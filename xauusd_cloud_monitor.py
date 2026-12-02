@@ -816,11 +816,15 @@ def send_feishu_card(webhook_url: str, res: dict):
     now_bjt = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
     now = res["now"]
     c5, c15 = res["c5"], res["c15"]
+    repo = os.environ.get("GITHUB_REPOSITORY", "sunnyluck-801/xauusd-sniper")
+    reset_url = f"https://github.com/{repo}/actions/workflows/xauusd_monitor.yml"
+    show_reset_btn = False
 
     if res["mode"] == "TRACKING":
         order = res["order"]
         dir_label = "多单" if order["direction"] == "LONG" else "空单"
         ev = res["event_type"]
+        show_reset_btn = not res.get("order_closed", False)
 
         if ev in ("TP1_HOLD_FOR_TP2", "TP2_HOLD_FOR_TP3"):
             header_color = "purple"
@@ -874,6 +878,7 @@ def send_feishu_card(webhook_url: str, res: dict):
         body_lines.append(f"\n**📋 新开仓核查明细**：\n{deduct_md}")
 
         if (score >= 80 or res["breakout_alert"]) and res["plan"]:
+            show_reset_btn = True
             p = res["plan"]
             body_lines.append(
                 f"\n**🎯 新单执行计划（已建档开启 TP1→TP2→TP3 全自动动态追踪）**：\n"
@@ -886,6 +891,26 @@ def send_feishu_card(webhook_url: str, res: dict):
         else:
             body_lines.append(f"\n**🛑 空仓指令**：当前无在场订单，且新开仓评分未满80分、未破箱体，继续空仓等待右侧机会。")
 
+    elements = [{"tag": "markdown", "content": "\n".join(body_lines)}]
+    if show_reset_btn:
+        elements.extend([
+            {"tag": "hr"},
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {
+                            "tag": "plain_text",
+                            "content": "🔄 没做这单 / 已平仓（点此跳转重置）",
+                        },
+                        "type": "default",
+                        "url": reset_url,
+                    }
+                ],
+            },
+        ])
+
     card_payload = {
         "msg_type": "interactive",
         "card": {
@@ -894,7 +919,7 @@ def send_feishu_card(webhook_url: str, res: dict):
                 "template": header_color,
                 "title": {"tag": "plain_text", "content": title},
             },
-            "elements": [{"tag": "markdown", "content": "\n".join(body_lines)}],
+            "elements": elements,
         },
     }
 
