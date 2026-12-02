@@ -14,6 +14,10 @@ on:
         description: '是否手动清空当前在场订单记忆（填 true 可重置为空仓寻猎态）'
         required: false
         default: 'false'
+      manual_entry:
+        description: '手动录入自开仓单跟单（如 LONG,3608.42 或 LONG,3608.42,3603.42,3614.42,3620.42,3626.42）'
+        required: false
+        default: ''
 
 jobs:
   scan-and-notify:
@@ -34,6 +38,7 @@ jobs:
       - name: Run XAUUSD 15m Sniper & Lifecycle Monitor
         env:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          MANUAL_ENTRY_INPUT: ${{ github.event.inputs.manual_entry }}
         run: |
           EXTRA_ARGS=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.force_test }}" = "true" ]; then
@@ -42,4 +47,8 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.reset_order }}" = "true" ]; then
             EXTRA_ARGS="$EXTRA_ARGS --reset-order"
           fi
-          python3 xauusd_cloud_monitor.py $EXTRA_ARGS
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "$MANUAL_ENTRY_INPUT" ]; then
+            python3 xauusd_cloud_monitor.py $EXTRA_ARGS --manual-entry "$MANUAL_ENTRY_INPUT"
+          else
+            python3 xauusd_cloud_monitor.py $EXTRA_ARGS
+          fi
