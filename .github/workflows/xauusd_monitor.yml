@@ -1,0 +1,38 @@
+name: XAUUSD 15m Feishu Sniper
+
+on:
+  schedule:
+    # 每15分钟触发一次（脚本内自动精准控制仅在北京时间 09:00-24:00 生效，周一至周五交易日运行）
+    - cron: '*/15 * * * 1-5'
+  workflow_dispatch:
+    inputs:
+      force_test:
+        description: '是否强制立即发送一条当前盘面诊断卡片（用于手动测试）'
+        required: false
+        default: 'true'
+
+jobs:
+  scan-and-notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore alert deduplication cache
+        uses: actions/cache@v4
+        with:
+          path: .xauusd_last_alert.json
+          key: xauusd-alert-state-${{ github.run_number }}
+          restore-keys: |
+            xauusd-alert-state-
+
+      - name: Run XAUUSD 15m Sniper Monitor
+        env:
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.force_test }}" = "true" ]; then
+            python3 xauusd_cloud_monitor.py --force-test
+          else
+            python3 xauusd_cloud_monitor.py
+          fi
