@@ -7,9 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       force_test:
-        description: '是否强制立即发送一条当前盘面诊断卡片（用于手动测试）'
+        description: '是否立即发送一条当前盘面/持仓护航卡片'
         required: false
         default: 'true'
+      reset_order:
+        description: '是否手动清空当前在场订单记忆（填 true 可重置为空仓寻猎态）'
+        required: false
+        default: 'false'
 
 jobs:
   scan-and-notify:
@@ -19,7 +23,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore alert deduplication cache
+      - name: Restore order lifecycle state cache
         uses: actions/cache@v4
         with:
           path: .xauusd_last_alert.json
@@ -27,12 +31,15 @@ jobs:
           restore-keys: |
             xauusd-alert-state-
 
-      - name: Run XAUUSD 15m Sniper Monitor
+      - name: Run XAUUSD 15m Sniper & Lifecycle Monitor
         env:
           FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
         run: |
+          EXTRA_ARGS=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.force_test }}" = "true" ]; then
-            python3 xauusd_cloud_monitor.py --force-test
-          else
-            python3 xauusd_cloud_monitor.py
+            EXTRA_ARGS="$EXTRA_ARGS --force-test"
           fi
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.reset_order }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --reset-order"
+          fi
+          python3 xauusd_cloud_monitor.py $EXTRA_ARGS
