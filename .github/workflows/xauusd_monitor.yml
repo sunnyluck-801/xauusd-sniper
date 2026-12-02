@@ -1,13 +1,11 @@
 name: XAUUSD 15m Feishu Sniper
 
 on:
-  schedule:
-    # 每15分钟触发一次（脚本内自动精准控制仅在北京时间 09:00-24:00 生效，周一至周五交易日运行）
-    - cron: '*/15 * * * 1-5'
+  # 由外部精准云定时器 (cron-job.org) 按北京时间 09:00-24:00 每15分钟 (:01/:16/:31/:46) 准点调用，零排队零丢包且永不因60天无提交暂停
   workflow_dispatch:
     inputs:
       force_test:
-        description: '是否立即发送一条当前盘面/持仓护航卡片'
+        description: '是否立即发送一条当前盘面/持仓护航卡片（自动定时调用传 false 保持静默过滤）'
         required: false
         default: 'true'
       reset_order:
