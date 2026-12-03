@@ -21,6 +21,9 @@ jobs:
   scan-and-notify:
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    concurrency:
+      group: xauusd-sniper-live
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
