@@ -132,17 +132,19 @@ def fetch_yahoo_calibrated_klines(interval: str, range_str: str, spot_mid: float
 
 def fetch_all_timeframes() -> dict:
     try:
-        with ThreadPoolExecutor(max_workers=4) as ex:
+        with ThreadPoolExecutor(max_workers=5) as ex:
             f_d = ex.submit(fetch_em_klines, 101, 80)
             f_60 = ex.submit(fetch_em_klines, 60, 220)
             f_15 = ex.submit(fetch_em_klines, 15, 260)
             f_5 = ex.submit(fetch_em_klines, 5, 260)
+            f_1 = ex.submit(fetch_em_klines, 1, 120)
             return {
                 "source": "Spot XAUUSD (直连源)",
                 "d1": calc_quant_indicators(f_d.result()),
                 "h1": calc_quant_indicators(f_60.result()),
                 "m15": calc_quant_indicators(f_15.result()),
                 "m5": calc_quant_indicators(f_5.result()),
+                "m1": f_1.result(),
             }
     except Exception:
         spot_mid = None
@@ -150,12 +152,18 @@ def fetch_all_timeframes() -> dict:
             spot_mid = fetch_swissquote_spot_mid()
         except Exception:
             pass
+        m5_bars = calc_quant_indicators(fetch_yahoo_calibrated_klines("5m", "5d", spot_mid))
+        try:
+            m1_bars = fetch_yahoo_calibrated_klines("1m", "1d", spot_mid)
+        except Exception:
+            m1_bars = m5_bars[-30:]
         return {
             "source": "Spot XAUUSD (国际源)",
             "d1": calc_quant_indicators(fetch_yahoo_calibrated_klines("1d", "3mo", spot_mid)),
             "h1": calc_quant_indicators(fetch_yahoo_calibrated_klines("60m", "1mo", spot_mid)),
             "m15": calc_quant_indicators(fetch_yahoo_calibrated_klines("15m", "10d", spot_mid)),
-            "m5": calc_quant_indicators(fetch_yahoo_calibrated_klines("5m", "5d", spot_mid)),
+            "m5": m5_bars,
+            "m1": m1_bars,
         }
 
 
@@ -541,7 +549,7 @@ def assess_continuation_momentum(direction: str, now: float, recent_ext: float, 
         if smc5["liq_sweep"] and smc5["liq_sweep"]["type"] == "BEAR_SWEEP":
             score -= 40
             notes.append(f"SMC 警示：上方 {smc5['liq_sweep']['swept_level']} 出现机构扫损冲高回落针 (-40)")
-        if smc5["last_event"] and smc5["last_event"]["type"] == "CHOCH_BEAR" and smc5["last_event"]["bars_ago"] <= 2:
+        if smc5["last_event"] and smc5["last_event"]["type"] == "CHOCH_BEAR" and smc5["last_event"]["bars_ago"] <= 2 and now <= smc5["last_event"]["level"] + 2.0:
             score -= 45
             notes.append(f"SMC 结构反转：5m 刚发生看跌 CHoCH 跌破 {smc5['last_event']['level']} (-45)")
 
@@ -617,21 +625,19 @@ def assess_continuation_momentum(direction: str, now: float, recent_ext: float, 
     return max(0, score), notes
 
 
-# ==================== 在场订单 V6.0 追踪引擎 (SuperTrend & SMC 结构动态锁利) ====================
+# ==================== 在场订单 V7.0 追踪引擎 (1分钟逐根时序回放，杜绝先损后盈误判) ====================
 def track_active_order(order: dict, data: dict) -> dict:
     m5, m15 = data["m5"], data["m15"]
+    m1 = data.get("m1") or m5[-30:]
     smc5 = analyze_smc_structure(m5, swing_len=3)
     smc15 = analyze_smc_structure(m15, swing_len=3)
-    now = m5[-1]["close"]
+    now = m1[-1]["close"]
     c5, c5_closed = m5[-1], m5[-2]
     c15 = m15[-1]
 
     last_bar_time = order.get("last_checked_bar_time", order.get("entry_bar_time", ""))
-    since_bars = [b for b in m5 if b["time"] >= last_bar_time] or [m5[-1]]
-    order["last_checked_bar_time"] = m5[-1]["time"]
-
-    recent_high = max(b["high"] for b in since_bars)
-    recent_low = min(b["low"] for b in since_bars)
+    since_bars = [b for b in m1 if b["time"] >= last_bar_time] or [m1[-1]]
+    order["last_checked_bar_time"] = m1[-1]["time"]
 
     direction = order["direction"]
     stage = order.get("stage", 0)
@@ -639,6 +645,37 @@ def track_active_order(order: dict, data: dict) -> dict:
     cur_sl = order["current_sl"]
     tp1, tp2, tp3 = order["tp1_price"], order["tp2_price"], order["tp3_price"]
     risk = order["risk"]
+
+    # 按时间先后逐根 1m K线回放，严格先判止损再判止盈（彻底杜绝先打损后拉升被误判为止盈！）
+    sl_hit_bar = None
+    tp_hit_level = 0
+    recent_high = since_bars[0]["high"]
+    recent_low = since_bars[0]["low"]
+    for b in since_bars:
+        if b["high"] > recent_high:
+            recent_high = b["high"]
+        if b["low"] < recent_low:
+            recent_low = b["low"]
+        if direction == "LONG":
+            if b["low"] <= cur_sl:
+                sl_hit_bar = b
+                break
+            if b["high"] >= tp3:
+                tp_hit_level = max(tp_hit_level, 3)
+            elif stage <= 1 and b["high"] >= tp2:
+                tp_hit_level = max(tp_hit_level, 2)
+            elif stage == 0 and b["high"] >= tp1:
+                tp_hit_level = max(tp_hit_level, 1)
+        else:
+            if b["high"] >= cur_sl:
+                sl_hit_bar = b
+                break
+            if b["low"] <= tp3:
+                tp_hit_level = max(tp_hit_level, 3)
+            elif stage <= 1 and b["low"] <= tp2:
+                tp_hit_level = max(tp_hit_level, 2)
+            elif stage == 0 and b["low"] <= tp1:
+                tp_hit_level = max(tp_hit_level, 1)
 
     pnl_now = round((now - entry) if direction == "LONG" else (entry - now), 2)
     fav_win = (recent_high - entry) if direction == "LONG" else (entry - recent_low)
@@ -652,18 +689,18 @@ def track_active_order(order: dict, data: dict) -> dict:
     age_hours = (time.time() - order.get("opened_ts", time.time())) / 3600.0
 
     if direction == "LONG":
-        target_next = tp1 if stage == 0 else (tp2 if stage == 1 else tp3)
-        if now <= cur_sl or (recent_low <= cur_sl and recent_high < target_next):
+        if sl_hit_bar is not None or now <= cur_sl:
             order_closed = True
+            hit_t = sl_hit_bar["time"][-5:] if sl_hit_bar else datetime.now(BJT).strftime("%H:%M")
             locked_pnl = round(cur_sl - entry, 2)
             if stage >= 1 or order.get("be_moved"):
                 event_type = "TRAILING_STOP_WIN"
-                event_msg = f"🛡️ **SuperTrend/阶梯锁利止损触发 (`{cur_sl:.2f}`)**：多单回撤触及保护位，实盘锁定 **`{locked_pnl:+.2f}` 美金** 利润收官（最高浮盈 `+{max_fav:.1f}` 美金），恢复空仓寻猎！"
+                event_msg = f"🛡️ **移动锁利/保本止损已在 `{hit_t}` 触发 (`{cur_sl:.2f}`)**：多单回撤触及保护位，实盘锁定 **`{locked_pnl:+.2f}` 美金** 收官（最高浮盈 `+{max_fav:.1f}` 美金），恢复空仓寻猎！"
             else:
                 event_type = "SL_CLOSE"
-                event_msg = f"🛑 **触及结构止损 (`{cur_sl:.2f}`)**：多单订单块防守破位结束离场，恢复空仓等待下一轮 SMC 共振信号。"
+                event_msg = f"🛑 **防守止损已在 `{hit_t}` 触发 (`{cur_sl:.2f}`)**：多单结构破位离场，严禁扛单，恢复空仓等待下一轮右侧信号。"
 
-        elif recent_high >= tp3:
+        elif tp_hit_level >= 3:
             cont_score, notes = assess_continuation_momentum("LONG", now, recent_high, risk, data, smc5)
             cont_info = {"score": cont_score, "notes": notes}
             order_closed = True
@@ -731,18 +768,18 @@ def track_active_order(order: dict, data: dict) -> dict:
                 event_msg = f"🛡️ **推保本响铃：多单最高已达 `{recent_high:.2f}`（浮盈 `+{max_fav:.1f}` 美金）**！请将止损推至成本位 **`{order['current_sl']:.2f}`** 锁死零风险，等待 TP1 (`{tp1:.2f}`) 自动冲关会诊！"
 
     else:  # SHORT
-        target_next = tp1 if stage == 0 else (tp2 if stage == 1 else tp3)
-        if now >= cur_sl or (recent_high >= cur_sl and recent_low > target_next):
+        if sl_hit_bar is not None or now >= cur_sl:
             order_closed = True
+            hit_t = sl_hit_bar["time"][-5:] if sl_hit_bar else datetime.now(BJT).strftime("%H:%M")
             locked_pnl = round(entry - cur_sl, 2)
             if stage >= 1 or order.get("be_moved"):
                 event_type = "TRAILING_STOP_WIN"
-                event_msg = f"🛡️ **SuperTrend/阶梯锁利止损触发 (`{cur_sl:.2f}`)**：空单反抽触及保护位，锁定 **`{locked_pnl:+.2f}` 美金** 利润收官，恢复空仓寻猎！"
+                event_msg = f"🛡️ **移动锁利/保本止损已在 `{hit_t}` 触发 (`{cur_sl:.2f}`)**：空单反抽触及保护位，锁定 **`{locked_pnl:+.2f}` 美金** 收官，恢复空仓寻猎！"
             else:
                 event_type = "SL_CLOSE"
-                event_msg = f"🛑 **触及结构止损 (`{cur_sl:.2f}`)**：空单防守破位结束离场，恢复空仓等待下一轮机会。"
+                event_msg = f"🛑 **防守止损已在 `{hit_t}` 触发 (`{cur_sl:.2f}`)**：空单结构破位离场，恢复空仓等待下一轮机会。"
 
-        elif recent_low <= tp3:
+        elif tp_hit_level >= 3:
             cont_score, notes = assess_continuation_momentum("SHORT", now, recent_low, risk, data, smc5)
             cont_info = {"score": cont_score, "notes": notes}
             order_closed = True
@@ -870,7 +907,10 @@ def evaluate_new_entry(data: dict) -> dict:
     c60 = h1[-1]
     kz_name, kz_bonus = get_killzone_info(datetime.now(BJT))
 
-    # 1. 多因子主导方向识别 (SuperTrend + SMC 结构 + HMA 零延迟斜率)
+    # 1. 1H 大级别趋势铁律 + 多因子主导方向识别
+    macro_bull = (c60["ema20"] > c60["ema60"] and now > c60["ema60"] and c60["st_dir"] == 1)
+    macro_bear = (c60["ema20"] < c60["ema60"] and now < c60["ema60"] and c60["st_dir"] == -1)
+
     bull_votes = (1 if c15["st_dir"] == 1 else 0) + (1 if c5["st_dir"] == 1 else 0) + (1 if smc15["struct_trend"] >= 0 and smc5["struct_trend"] == 1 else 0) + (1 if c5["hma9"] > c5["hma21"] else 0)
     bear_votes = (1 if c15["st_dir"] == -1 else 0) + (1 if c5["st_dir"] == -1 else 0) + (1 if smc15["struct_trend"] <= 0 and smc5["struct_trend"] == -1 else 0) + (1 if c5["hma9"] < c5["hma21"] else 0)
 
@@ -881,19 +921,22 @@ def evaluate_new_entry(data: dict) -> dict:
     else:
         bias = "NEUTRAL"
 
-    # 2. 检测机构级真突破 (SMC BOS/CHoCH + TTM Squeeze 释放 / 位移大K线)
-    breakout_alert = None
+    # 近3根5m累计波幅（防高潮大阳/大阴顶部追单）
+    move_3bar = max(b["high"] for b in m5[-3:]) - min(b["low"] for b in m5[-3:])
     c5_body = abs(c5_closed["close"] - c5_closed["open"])
     c5_uw = c5_closed["high"] - max(c5_closed["open"], c5_closed["close"])
     c5_lw = min(c5_closed["open"], c5_closed["close"]) - c5_closed["low"]
+    is_climax = (move_3bar > 13.5) or (c5_body > max(6.5, 2.2 * c5_closed["atr14"]))
 
+    # 2. 检测机构级真突破（严格顺1H大势、非高潮追尾）
+    breakout_alert = None
     ev5 = smc5["last_event"]
-    if ev5 and ev5["bars_ago"] <= 1 and c5_body >= max(2.2, 0.6 * c5_closed["atr14"]):
-        if ev5["type"] in ("BOS_BULL", "CHOCH_BULL") and c5_uw < c5_body and now >= ev5["level"] and c5["chop"] < 58:
+    if ev5 and ev5["bars_ago"] <= 1 and not is_climax and c5_body >= max(2.2, 0.6 * c5_closed["atr14"]):
+        if ev5["type"] in ("BOS_BULL", "CHOCH_BULL") and not macro_bear and c5_uw < c5_body and now >= ev5["level"] and c5["chop"] < 58:
             sqz_txt = " + Squeeze挤压释放" if (c5["sqz_fired"] or m5[-2]["sqz_fired"]) else ""
             breakout_alert = f"⚡ SMC {ev5['type']} 向上位移真突破 `{ev5['level']}`（5m实体+{c5_body:.1f}美金{sqz_txt}）"
             bias = "LONG"
-        elif ev5["type"] in ("BOS_BEAR", "CHOCH_BEAR") and c5_lw < c5_body and now <= ev5["level"] and c5["chop"] < 58:
+        elif ev5["type"] in ("BOS_BEAR", "CHOCH_BEAR") and not macro_bull and c5_lw < c5_body and now <= ev5["level"] and c5["chop"] < 58:
             sqz_txt = " + Squeeze挤压释放" if (c5["sqz_fired"] or m5[-2]["sqz_fired"]) else ""
             breakout_alert = f"⚡ SMC {ev5['type']} 向下位移真破位 `{ev5['level']}`（5m实体-{c5_body:.1f}美金{sqz_txt}）"
             bias = "SHORT"
@@ -952,15 +995,25 @@ def evaluate_new_entry(data: dict) -> dict:
             score -= 25
             factors.append(f"❌ 头顶供给区过近 (-25分)：上方强阻/订单块 {nearest_res:.2f} 距现价仅 {nearest_res-now:.1f} 美金")
 
-        # 止损锚定：取 5m SuperTrend 绿轨、近端多头OB底沿、近4根K线最低点外侧的合理保护位
+        # 因子 F: 逆1H大势与脉冲高潮硬过滤
+        if macro_bear:
+            score -= 45
+            breakout_alert = None
+            factors.append("❌ 逆1H大空头禁多 (-45分)：1H处于空头趋势且价格在EMA60下方，不做逆势反弹多")
+        if is_climax:
+            score -= 35
+            breakout_alert = None
+            factors.append(f"❌ 脉冲高潮禁追 (-35分)：近15分钟已急涨 {move_3bar:.1f} 美金，严禁山顶追多，等回踩FVG再进")
+
+        # 真实结构止损（紧贴近4根5m波段低点外侧，距离过远 >9 美金说明已在半空追高，严禁开仓）
         swing_l = min(b["low"] for b in m5[-4:])
-        st_anchor = c5["st_val"] - 0.6 if c5["st_dir"] == 1 else swing_l - 1.2
-        raw_sl = max(now - 8.8, min(swing_l - 1.0, st_anchor))
+        raw_sl = swing_l - 1.2
         sl = avoid_round_number_trap(raw_sl, "LONG")
         risk = round(now - sl, 2)
-        if risk > 9.2 or risk < 2.2:
-            score -= 25
-            factors.append(f"⚠️ 止损跨度失衡 (-25分)：SMC/SuperTrend 结构止损需 {risk:.1f} 美金")
+        if risk > 9.0 or risk < 2.2:
+            score -= 45
+            breakout_alert = None
+            factors.append(f"❌ 真实结构止损过大 (-45分)：距下方真实防守位 {sl:.2f} 需 {risk:.1f} 美金，严禁半空悬空追高")
         risk = max(risk, 3.0)
         tp1 = round(now + max(risk * 1.2, min(nearest_res - 0.4, risk * 1.35)) if nearest_res - now >= 4.2 else now + risk * 1.2, 2)
         tp2 = round(now + risk * 2.3, 2)
@@ -1030,14 +1083,23 @@ def evaluate_new_entry(data: dict) -> dict:
             score -= 25
             factors.append(f"❌ 脚踩需求区过近 (-25分)：下方强支撑/订单块 {nearest_sup:.2f} 距现价仅 {now-nearest_sup:.1f} 美金")
 
+        if macro_bull:
+            score -= 45
+            breakout_alert = None
+            factors.append("❌ 逆1H大牛市禁空 (-45分)：1H处于多头主升且价格在EMA60上方，严禁在回调地板追空")
+        if is_climax:
+            score -= 35
+            breakout_alert = None
+            factors.append(f"❌ 急跌高潮禁追空 (-35分)：近15分钟已急跌 {move_3bar:.1f} 美金，严禁地板追空")
+
         swing_h = max(b["high"] for b in m5[-4:])
-        st_anchor = c5["st_val"] + 0.6 if c5["st_dir"] == -1 else swing_h + 1.2
-        raw_sl = min(now + 8.8, max(swing_h + 1.0, st_anchor))
+        raw_sl = swing_h + 1.2
         sl = avoid_round_number_trap(raw_sl, "SHORT")
         risk = round(sl - now, 2)
-        if risk > 9.2 or risk < 2.2:
-            score -= 25
-            factors.append(f"⚠️ 止损跨度失衡 (-25分)：SMC/SuperTrend 结构止损需 {risk:.1f} 美金")
+        if risk > 9.0 or risk < 2.2:
+            score -= 45
+            breakout_alert = None
+            factors.append(f"❌ 真实结构止损过大 (-45分)：距上方真实防守位 {sl:.2f} 需 {risk:.1f} 美金，严禁半空悬空追空")
         risk = max(risk, 3.0)
         tp1 = round(now - max(risk * 1.2, min(now - nearest_sup - 0.4, risk * 1.35)) if now - nearest_sup >= 4.2 else now - risk * 1.2, 2)
         tp2 = round(now - risk * 2.3, 2)
