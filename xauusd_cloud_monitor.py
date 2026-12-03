@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-XAUUSD (伦敦金) 15分钟云端智能狙击与 TP1-TP3 动态追踪系统 (V6.0 机构 SMC + 波动率多因子版)
+XAUUSD (伦敦金) 15分钟云端智能狙击与 TP1-TP3 动态追踪系统 (V7.1 机构 SMC + 波动率多因子版)
 
 融合 GitHub 主流开源黄金量化因子体系 (smart-money-concepts / pandas-ta / TTM Squeeze):
   1. SMC 市场结构: Fractal Swing High/Low, BOS (顺势结构突破), CHoCH (趋势特征反转)
@@ -528,14 +528,16 @@ def save_state(state_file: str, state: dict):
         pass
 
 
-# ==================== V6.0 到位冲关二次会诊 (SMC + SuperTrend + CHOP + ADX + VWAP) ====================
+# ==================== V7.1 到位冲关二次会诊 (SMC + SuperTrend + CHOP + ADX + VWAP) ====================
 def assess_continuation_momentum(direction: str, now: float, recent_ext: float, risk: float, data: dict, smc5: dict) -> tuple:
     """
     到达 TP1 / TP2 时，用现代六维量化因子裁决是【立即止盈落袋】还是【SuperTrend移动锁利继续格局拿大肉】
     """
-    m5, m15, h1 = data["m5"], data["m15"], data["h1"]
+    m5, m15, h1, d1 = data["m5"], data["m15"], data["h1"], data["d1"]
     c5, c5_closed = m5[-1], m5[-2]
     c15 = m15[-1]
+    prev_day_high = d1[-2]["high"] if len(d1) >= 2 else 0.0
+    prev_day_low = d1[-2]["low"] if len(d1) >= 2 else 0.0
 
     score = 100
     notes = []
@@ -543,6 +545,9 @@ def assess_continuation_momentum(direction: str, now: float, recent_ext: float, 
     body = abs(c5_closed["close"] - c5_closed["open"])
     upper_wick = c5_closed["high"] - max(c5_closed["open"], c5_closed["close"])
     lower_wick = min(c5_closed["open"], c5_closed["close"]) - c5_closed["low"]
+    cur_body = abs(c5["close"] - c5["open"])
+    cur_uw = c5["high"] - max(c5["open"], c5["close"])
+    cur_lw = min(c5["open"], c5["close"]) - c5["low"]
 
     if direction == "LONG":
         # 1) Liquidity Sweep 扫顶或反向 CHoCH 结构转空
@@ -552,6 +557,14 @@ def assess_continuation_momentum(direction: str, now: float, recent_ext: float, 
         if smc5["last_event"] and smc5["last_event"]["type"] == "CHOCH_BEAR" and smc5["last_event"]["bars_ago"] <= 2 and now <= smc5["last_event"]["level"] + 2.0:
             score -= 45
             notes.append(f"SMC 结构反转：5m 刚发生看跌 CHoCH 跌破 {smc5['last_event']['level']} (-45)")
+
+        # 2) 当根长上影/前一日大双顶强阻墙检查
+        if cur_uw > 2.2 and cur_uw > cur_body:
+            score -= 30
+            notes.append(f"当根 5m 冲高留下 {cur_uw:.1f} 美金长上影抛压 (-30)")
+        if prev_day_high > 0 and -1.0 <= (prev_day_high - recent_ext) <= 2.5:
+            score -= 25
+            notes.append(f"正撞上前一日最高点大双顶强阻墙({prev_day_high:.2f}) (-25)")
 
         # 2) 回吐与 SuperTrend / HMA(9) 零延迟线检查
         pullback = recent_ext - now
@@ -589,9 +602,15 @@ def assess_continuation_momentum(direction: str, now: float, recent_ext: float, 
         if smc5["liq_sweep"] and smc5["liq_sweep"]["type"] == "BULL_SWEEP":
             score -= 40
             notes.append(f"SMC 警示：下方 {smc5['liq_sweep']['swept_level']} 出现机构扫损探底抽回针 (-40)")
-        if smc5["last_event"] and smc5["last_event"]["type"] == "CHOCH_BULL" and smc5["last_event"]["bars_ago"] <= 2:
+        if smc5["last_event"] and smc5["last_event"]["type"] == "CHOCH_BULL" and smc5["last_event"]["bars_ago"] <= 2 and now >= smc5["last_event"]["level"] - 2.0:
             score -= 45
             notes.append(f"SMC 结构反转：5m 刚发生看涨 CHoCH 突破 {smc5['last_event']['level']} (-45)")
+        if cur_lw > 2.2 and cur_lw > cur_body:
+            score -= 30
+            notes.append(f"当根 5m 探底留下 {cur_lw:.1f} 美金长下影承接 (-30)")
+        if prev_day_low > 0 and -1.0 <= (recent_ext - prev_day_low) <= 2.5:
+            score -= 25
+            notes.append(f"正踩上前一日最低点大双底强支撑({prev_day_low:.2f}) (-25)")
 
         bounce = now - recent_ext
         if bounce > max(3.2, 0.45 * risk):
@@ -646,7 +665,8 @@ def track_active_order(order: dict, data: dict) -> dict:
     tp1, tp2, tp3 = order["tp1_price"], order["tp2_price"], order["tp3_price"]
     risk = order["risk"]
 
-    # 按时间先后逐根 1m K线回放，严格先判止损再判止盈（彻底杜绝先打损后拉升被误判为止盈！）
+    # 按时间先后逐根 1m K线回放，严格先判止损再判止盈；新上调的止损仅对上调时刻之后的K线生效（防同根K线幽灵扫损）
+    sl_guard_time = order.get("sl_updated_bar_time", "")
     sl_hit_bar = None
     tp_hit_level = 0
     recent_high = since_bars[0]["high"]
@@ -656,8 +676,9 @@ def track_active_order(order: dict, data: dict) -> dict:
             recent_high = b["high"]
         if b["low"] < recent_low:
             recent_low = b["low"]
+        can_check_sl = (not sl_guard_time) or (b["time"] > sl_guard_time)
         if direction == "LONG":
-            if b["low"] <= cur_sl:
+            if can_check_sl and b["low"] <= cur_sl:
                 sl_hit_bar = b
                 break
             if b["high"] >= tp3:
@@ -667,7 +688,7 @@ def track_active_order(order: dict, data: dict) -> dict:
             elif stage == 0 and b["high"] >= tp1:
                 tp_hit_level = max(tp_hit_level, 1)
         else:
-            if b["high"] >= cur_sl:
+            if can_check_sl and b["high"] >= cur_sl:
                 sl_hit_bar = b
                 break
             if b["low"] <= tp3:
@@ -734,9 +755,12 @@ def track_active_order(order: dict, data: dict) -> dict:
             if cont_score >= 60 and now > entry + 2.0:
                 order["stage"] = 1
                 order["be_moved"] = True
-                st_guard = c5["st_val"] if (c5["st_dir"] == 1 and c5["st_val"] > entry) else (entry + max(1.8, 0.35 * risk))
-                new_sl = round(min(now - 2.0, max(entry + 1.8, st_guard)), 2)
+                # 过TP1继续拿TP2时，至少锁住 TP1 利润的 65%，绝不把大肉吐回去
+                lock_65 = entry + 0.65 * (tp1 - entry)
+                st_guard = c5["st_val"] if (c5["st_dir"] == 1 and c5["st_val"] > lock_65) else lock_65
+                new_sl = round(min(now - 1.8, max(lock_65, st_guard)), 2)
                 order["current_sl"] = max(order["current_sl"], new_sl)
+                order["sl_updated_bar_time"] = m1[-1]["time"]
                 event_type = "TP1_HOLD_FOR_TP2"
                 event_msg = (
                     f"🚀 **到达 TP1 (`{tp1:.2f}`)！六维冲关会诊 `{cont_score}/100 分` —— 趋势强劲别下车，继续拿向 TP2 (`{tp2:.2f}`)！**\n"
@@ -813,9 +837,11 @@ def track_active_order(order: dict, data: dict) -> dict:
             if cont_score >= 60 and now < entry - 2.0:
                 order["stage"] = 1
                 order["be_moved"] = True
-                st_guard = c5["st_val"] if (c5["st_dir"] == -1 and c5["st_val"] < entry) else (entry - max(1.8, 0.35 * risk))
-                new_sl = round(max(now + 2.0, min(entry - 1.8, st_guard)), 2)
+                lock_65 = entry - 0.65 * (entry - tp1)
+                st_guard = c5["st_val"] if (c5["st_dir"] == -1 and c5["st_val"] < lock_65) else lock_65
+                new_sl = round(max(now + 1.8, min(lock_65, st_guard)), 2)
                 order["current_sl"] = min(order["current_sl"], new_sl)
+                order["sl_updated_bar_time"] = m1[-1]["time"]
                 event_type = "TP1_HOLD_FOR_TP2"
                 event_msg = (
                     f"🚀 **到达 TP1 (`{tp1:.2f}`)！六维冲关会诊 `{cont_score}/100 分` —— 下杀强劲别下车，继续拿向 TP2 (`{tp2:.2f}`)！**\n"
@@ -893,14 +919,16 @@ def track_active_order(order: dict, data: dict) -> dict:
     }
 
 
-# ==================== 空仓寻猎态 V6.0 六维量化共振评估 ====================
+# ==================== 空仓寻猎态 V7.1 六维量化共振评估 ====================
 def evaluate_new_entry(data: dict) -> dict:
     d1, h1, m15, m5 = data["d1"], data["h1"], data["m15"], data["m5"]
     smc5 = analyze_smc_structure(m5, swing_len=3)
     smc15 = analyze_smc_structure(m15, swing_len=3)
 
     today = d1[-1]
-    now = m5[-1]["close"]
+    m1 = data.get("m1") or m5[-10:]
+    now = m1[-1]["close"]
+    cur_m1_time = m1[-1]["time"]
     day_high, day_low = today["high"], today["low"]
     c5, c5_closed, c5_prev = m5[-1], m5[-2], m5[-3]
     c15 = m15[-1]
@@ -921,22 +949,25 @@ def evaluate_new_entry(data: dict) -> dict:
     else:
         bias = "NEUTRAL"
 
-    # 近3根5m累计波幅（防高潮大阳/大阴顶部追单）
+    # 区分“底部/扫损首根起爆”与“高位末端脉冲高潮”
     move_3bar = max(b["high"] for b in m5[-3:]) - min(b["low"] for b in m5[-3:])
+    move_10_up = now - min(b["low"] for b in m5[-10:])
+    move_10_dn = max(b["high"] for b in m5[-10:]) - now
     c5_body = abs(c5_closed["close"] - c5_closed["open"])
     c5_uw = c5_closed["high"] - max(c5_closed["open"], c5_closed["close"])
     c5_lw = min(c5_closed["open"], c5_closed["close"]) - c5_closed["low"]
-    is_climax = (move_3bar > 13.5) or (c5_body > max(6.5, 2.2 * c5_closed["atr14"]))
+    is_climax_bull = (move_10_up > 16.0 and c5["vwap_z"] > 1.6) or (move_3bar > 15.0 and c5["vwap_z"] > 1.7)
+    is_climax_bear = (move_10_dn > 16.0 and c5["vwap_z"] < -1.6) or (move_3bar > 15.0 and c5["vwap_z"] < -1.7)
 
-    # 2. 检测机构级真突破（严格顺1H大势、非高潮追尾）
+    # 2. 检测机构级真突破（严格顺1H大势、非高位末端高潮）
     breakout_alert = None
     ev5 = smc5["last_event"]
-    if ev5 and ev5["bars_ago"] <= 1 and not is_climax and c5_body >= max(2.2, 0.6 * c5_closed["atr14"]):
-        if ev5["type"] in ("BOS_BULL", "CHOCH_BULL") and not macro_bear and c5_uw < c5_body and now >= ev5["level"] and c5["chop"] < 58:
+    if ev5 and ev5["bars_ago"] <= 1 and c5_body >= max(2.2, 0.6 * c5_closed["atr14"]):
+        if ev5["type"] in ("BOS_BULL", "CHOCH_BULL") and not macro_bear and not is_climax_bull and c5_uw < c5_body and now >= ev5["level"] and c5["chop"] < 58:
             sqz_txt = " + Squeeze挤压释放" if (c5["sqz_fired"] or m5[-2]["sqz_fired"]) else ""
             breakout_alert = f"⚡ SMC {ev5['type']} 向上位移真突破 `{ev5['level']}`（5m实体+{c5_body:.1f}美金{sqz_txt}）"
             bias = "LONG"
-        elif ev5["type"] in ("BOS_BEAR", "CHOCH_BEAR") and not macro_bull and c5_lw < c5_body and now <= ev5["level"] and c5["chop"] < 58:
+        elif ev5["type"] in ("BOS_BEAR", "CHOCH_BEAR") and not macro_bull and not is_climax_bear and c5_lw < c5_body and now <= ev5["level"] and c5["chop"] < 58:
             sqz_txt = " + Squeeze挤压释放" if (c5["sqz_fired"] or m5[-2]["sqz_fired"]) else ""
             breakout_alert = f"⚡ SMC {ev5['type']} 向下位移真破位 `{ev5['level']}`（5m实体-{c5_body:.1f}美金{sqz_txt}）"
             bias = "SHORT"
@@ -995,19 +1026,20 @@ def evaluate_new_entry(data: dict) -> dict:
             score -= 25
             factors.append(f"❌ 头顶供给区过近 (-25分)：上方强阻/订单块 {nearest_res:.2f} 距现价仅 {nearest_res-now:.1f} 美金")
 
-        # 因子 F: 逆1H大势与脉冲高潮硬过滤
+        # 因子 F: 逆1H大势与高位脉冲高潮硬过滤
         if macro_bear:
             score -= 45
             breakout_alert = None
             factors.append("❌ 逆1H大空头禁多 (-45分)：1H处于空头趋势且价格在EMA60下方，不做逆势反弹多")
-        if is_climax:
+        if is_climax_bull:
             score -= 35
             breakout_alert = None
-            factors.append(f"❌ 脉冲高潮禁追 (-35分)：近15分钟已急涨 {move_3bar:.1f} 美金，严禁山顶追多，等回踩FVG再进")
+            factors.append(f"❌ 高位脉冲高潮禁追 (-35分)：近期已连续急涨 {move_10_up:.1f} 美金且偏离VWAP +{c5['vwap_z']}σ，严禁山顶追多")
 
-        # 真实结构止损（紧贴近4根5m波段低点外侧，距离过远 >9 美金说明已在半空追高，严禁开仓）
+        # 真实结构止损（最小给足 4.8美金 / 1.1*ATR 呼吸垫防毛刺秒扫，最大严控 <=9.0 美金）
         swing_l = min(b["low"] for b in m5[-4:])
-        raw_sl = swing_l - 1.2
+        min_breath = max(4.8, round(1.1 * c5["atr14"], 2))
+        raw_sl = min(swing_l - 1.2, now - min_breath)
         sl = avoid_round_number_trap(raw_sl, "LONG")
         risk = round(now - sl, 2)
         if risk > 9.0 or risk < 2.2:
@@ -1022,7 +1054,7 @@ def evaluate_new_entry(data: dict) -> dict:
         plan = {
             "dir_cn": "做多 (SMC+SuperTrend 顺势多)",
             "entry": f"{now:.2f} 附近",
-            "sl": f"{sl:.2f} (风险 {risk:.1f} 美金 | SuperTrend/OB防守)",
+            "sl": f"{sl:.2f} (风险 {risk:.1f} 美金 | 结构+ATR呼吸防守)",
             "tp1": f"{tp1:.2f} (到位自动六维会诊)",
             "tp2": f"{tp2:.2f}",
             "tp3": f"{tp3:.2f}",
@@ -1040,8 +1072,9 @@ def evaluate_new_entry(data: dict) -> dict:
             "risk": risk,
             "opened_ts": time.time(),
             "opened_time_bjt": datetime.now(BJT).strftime("%Y-%m-%d %H:%M"),
-            "entry_bar_time": m5[-1]["time"],
-            "last_checked_bar_time": m5[-1]["time"],
+            "entry_bar_time": cur_m1_time,
+            "last_checked_bar_time": cur_m1_time,
+            "sl_updated_bar_time": cur_m1_time,
             "be_moved": False,
             "max_favorable": 0.0,
         }
@@ -1087,13 +1120,14 @@ def evaluate_new_entry(data: dict) -> dict:
             score -= 45
             breakout_alert = None
             factors.append("❌ 逆1H大牛市禁空 (-45分)：1H处于多头主升且价格在EMA60上方，严禁在回调地板追空")
-        if is_climax:
+        if is_climax_bear:
             score -= 35
             breakout_alert = None
-            factors.append(f"❌ 急跌高潮禁追空 (-35分)：近15分钟已急跌 {move_3bar:.1f} 美金，严禁地板追空")
+            factors.append(f"❌ 低位急跌高潮禁追空 (-35分)：近期已连续急跌 {move_10_dn:.1f} 美金且偏离VWAP {c5['vwap_z']}σ，严禁地板追空")
 
         swing_h = max(b["high"] for b in m5[-4:])
-        raw_sl = swing_h + 1.2
+        min_breath = max(4.8, round(1.1 * c5["atr14"], 2))
+        raw_sl = max(swing_h + 1.2, now + min_breath)
         sl = avoid_round_number_trap(raw_sl, "SHORT")
         risk = round(sl - now, 2)
         if risk > 9.0 or risk < 2.2:
@@ -1108,7 +1142,7 @@ def evaluate_new_entry(data: dict) -> dict:
         plan = {
             "dir_cn": "做空 (SMC+SuperTrend 顺势空)",
             "entry": f"{now:.2f} 附近",
-            "sl": f"{sl:.2f} (风险 {risk:.1f} 美金 | SuperTrend/OB防守)",
+            "sl": f"{sl:.2f} (风险 {risk:.1f} 美金 | 结构+ATR呼吸防守)",
             "tp1": f"{tp1:.2f} (到位自动六维会诊)",
             "tp2": f"{tp2:.2f}",
             "tp3": f"{tp3:.2f}",
@@ -1126,8 +1160,9 @@ def evaluate_new_entry(data: dict) -> dict:
             "risk": risk,
             "opened_ts": time.time(),
             "opened_time_bjt": datetime.now(BJT).strftime("%Y-%m-%d %H:%M"),
-            "entry_bar_time": m5[-1]["time"],
-            "last_checked_bar_time": m5[-1]["time"],
+            "entry_bar_time": cur_m1_time,
+            "last_checked_bar_time": cur_m1_time,
+            "sl_updated_bar_time": cur_m1_time,
             "be_moved": False,
             "max_favorable": 0.0,
         }
@@ -1158,7 +1193,7 @@ def evaluate_new_entry(data: dict) -> dict:
     }
 
 
-# ==================== 飞书卡片推送 (V6.0 六维机构量化视图) ====================
+# ==================== 飞书卡片推送 (V7.1 六维机构量化视图) ====================
 def send_feishu_card(webhook_url: str, res: dict):
     now_bjt = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
     now = res["now"]
@@ -1187,7 +1222,7 @@ def send_feishu_card(webhook_url: str, res: dict):
             title = f"⚠️ 黄金(XAUUSD) SMC结构风控离场提醒 | 现价 {now:.2f}"
         else:
             header_color = "turquoise"
-            title = f"📌 黄金(XAUUSD) 在场{dir_label} V6.0 六维护航 | 现价 {now:.2f}"
+            title = f"📌 黄金(XAUUSD) 在场{dir_label} V7.1 六维护航 | 现价 {now:.2f}"
 
         body_lines = [
             f"<at id=\"all\"></at> **扫描时间**：`{now_bjt}`（北京时间）",
@@ -1198,7 +1233,7 @@ def send_feishu_card(webhook_url: str, res: dict):
         if res["event_msg"]:
             body_lines.append(f"\n**🔔 核心操作指令**：\n{res['event_msg']}")
         else:
-            body_lines.append(f"\n**📊 V6.0 量化持仓体检**：\n{res['health']}")
+            body_lines.append(f"\n**📊 V7.1 量化持仓体检**：\n{res['health']}")
     else:
         score = res["score"]
         smc5 = res["smc5"]
@@ -1207,10 +1242,10 @@ def send_feishu_card(webhook_url: str, res: dict):
             title = f"🔔 黄金(XAUUSD) SMC关键结构真突破 | 现价 {now:.2f}"
         elif score >= 80:
             header_color = "green" if res["bias"] == "LONG" else "wathet"
-            title = f"🟢 黄金(XAUUSD) V6.0 六维高分狙击 ({score}分) | 现价 {now:.2f}"
+            title = f"🟢 黄金(XAUUSD) V7.1 六维高分狙击 ({score}分) | 现价 {now:.2f}"
         else:
             header_color = "grey"
-            title = f"📡 黄金(XAUUSD) V6.0 空仓量化诊断 ({score}分) | 现价 {now:.2f}"
+            title = f"📡 黄金(XAUUSD) V7.1 空仓量化诊断 ({score}分) | 现价 {now:.2f}"
 
         ev_txt = f"{smc5['last_event']['type']}@{smc5['last_event']['level']}" if smc5["last_event"] else "区间蓄势"
         sqz_txt = "🔴挤压蓄势中" if c5["sqz_on"] else ("🔥挤压刚释放!" if c5["sqz_fired"] else f"动量{c5['sqz_mom']:+.2f}")
@@ -1221,7 +1256,7 @@ def send_feishu_card(webhook_url: str, res: dict):
             f"**实时现价**：**{now:.2f}** ｜ 日内区间：`{res['day_low']:.2f} – {res['day_high']:.2f}` ｜ 日内VWAP：`{c5['vwap']}` (`{c5['vwap_z']:+.1f}σ`)",
             f"**零延迟趋势**：5m SuperTrend `{'🟢多' if c5['st_dir']==1 else '🔴空'}({c5['st_val']})` ｜ 15m `{'🟢多' if c15['st_dir']==1 else '🔴空'}({c15['st_val']})` ｜ HMA9/21 `{c5['hma9']}/{c5['hma21']}`",
             f"**SMC & 波动率**：结构 `{ev_txt}` ｜ 波段 `{smc5['last_swing_low']}–{smc5['last_swing_high']}` ｜ CHOP `{c5['chop']}` ｜ ADX `{c5['adx']}` ｜ `{sqz_txt}`",
-            f"**V6.0 共振评分**：**{score} / 100 分**",
+            f"**V7.1 共振评分**：**{score} / 100 分**",
         ]
         if res["breakout_alert"]:
             body_lines.append(f"**位移突破**：**{res['breakout_alert']}**")
@@ -1231,7 +1266,7 @@ def send_feishu_card(webhook_url: str, res: dict):
             show_reset_btn = True
             p = res["plan"]
             body_lines.append(
-                f"\n**🎯 V6.0 唯一执行计划（已自动开启 SuperTrend+SMC 动态止盈追踪）**：\n"
+                f"\n**🎯 V7.1 唯一执行计划（已自动开启 SuperTrend+SMC 动态止盈追踪）**：\n"
                 f"• **顺势方向**：**{p['dir_cn']}**\n"
                 f"• **进场参考**：`{p['entry']}`（只设初始止损，勿挂死TP1全平限价单）\n"
                 f"• **机构防守止损**：`{p['sl']}`\n"
@@ -1323,7 +1358,7 @@ def build_manual_order(spec: str, data: dict) -> dict:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="XAUUSD 15m V6.0 Institutional SMC & Volatility Cloud Sniper")
+    parser = argparse.ArgumentParser(description="XAUUSD 15m V7.1 Institutional SMC & Volatility Cloud Sniper")
     parser.add_argument("--webhook", default=os.environ.get("FEISHU_WEBHOOK", ""), help="Feishu Bot Webhook URL")
     parser.add_argument("--force-test", action="store_true", help="Send Feishu status card immediately")
     parser.add_argument("--reset-order", action="store_true", help="Manually clear active order tracking state")
@@ -1355,7 +1390,7 @@ def main():
     if state.get("active_order"):
         res = track_active_order(state["active_order"], data)
         print(
-            f"[{now_bjt.strftime('%Y-%m-%d %H:%M:%S')} BJT] [V6.0持仓追踪 stage={res['order'].get('stage',0)}] "
+            f"[{now_bjt.strftime('%Y-%m-%d %H:%M:%S')} BJT] [V7.1持仓追踪 stage={res['order'].get('stage',0)}] "
             f"现价:{res['now']:.2f} | 浮盈:{res['pnl_now']:+.2f} | 事件:{res['event_type']} | 结单:{res['order_closed']}"
         )
         if res["order_closed"]:
@@ -1370,14 +1405,14 @@ def main():
                 print("错误: 未配置 FEISHU_WEBHOOK", file=sys.stderr)
                 sys.exit(1)
             resp = send_feishu_card(args.webhook, res)
-            print("飞书V6.0持仓推送成功:", resp)
+            print("飞书V7.1持仓推送成功:", resp)
         else:
             print("在场订单健康持有中，未触发新阶段节点，保持静默不打扰。")
         return
 
     res = evaluate_new_entry(data)
     print(
-        f"[{now_bjt.strftime('%Y-%m-%d %H:%M:%S')} BJT] [V6.0空仓寻猎] 现价:{res['now']:.2f} | "
+        f"[{now_bjt.strftime('%Y-%m-%d %H:%M:%S')} BJT] [V7.1空仓寻猎] 现价:{res['now']:.2f} | "
         f"倾向:{res['bias']} | 六维评分:{res['score']} | 破位:{res['breakout_alert']}"
     )
 
@@ -1390,7 +1425,7 @@ def main():
             print("错误: 未配置 FEISHU_WEBHOOK", file=sys.stderr)
             sys.exit(1)
         resp = send_feishu_card(args.webhook, res)
-        print("飞书V6.0新信号推送成功:", resp)
+        print("飞书V7.1新信号推送成功:", resp)
     else:
         print("当前空仓且无高分/破位信号，保持静默不打扰。")
 
