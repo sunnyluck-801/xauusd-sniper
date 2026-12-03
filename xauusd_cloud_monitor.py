@@ -780,16 +780,11 @@ def track_active_order(order: dict, data: dict) -> dict:
                 event_msg = f"📈 **SuperTrend 动态移动止损上调**：多单稳步推进中，请将保护止损跟移至 5m SuperTrend 轨 **`{order['current_sl']:.2f}`**（锁利 `+{order['current_sl']-entry:.1f}` 美金）！"
 
         else:
-            # stage == 0: 检查 SMC CHoCH + SuperTrend 双重反转提前逃命，或首次推保本
+            # stage == 0: 仅检查 SMC CHoCH + SuperTrend 双重反转提前逃命（取消未到TP1前的过早推保本，给足呼吸空间）
             if c5["st_dir"] == -1 and c15["st_dir"] == -1 and smc5["struct_trend"] == -1 and now < entry - 1.5:
                 order_closed = True
                 event_type = "STRUCT_EXIT"
                 event_msg = f"⚠️ **SMC 结构提前证伪预警**：5m 发生看跌 CHoCH 且 5m/15m SuperTrend 双双翻空，建议现价 `{now:.2f}` 提前离场规避止损！"
-            elif (not order.get("be_moved")) and max_fav >= min(5.0, max(3.8, round(0.55 * risk, 2))) and now > entry + 1.5:
-                order["be_moved"] = True
-                order["current_sl"] = round(entry + 0.3, 2)
-                event_type = "BE_MOVE"
-                event_msg = f"🛡️ **推保本响铃：多单最高已达 `{recent_high:.2f}`（浮盈 `+{max_fav:.1f}` 美金）**！请将止损推至成本位 **`{order['current_sl']:.2f}`** 锁死零风险，等待 TP1 (`{tp1:.2f}`) 自动冲关会诊！"
 
     else:  # SHORT
         if sl_hit_bar is not None or now >= cur_sl:
@@ -864,11 +859,6 @@ def track_active_order(order: dict, data: dict) -> dict:
                 order_closed = True
                 event_type = "STRUCT_EXIT"
                 event_msg = f"⚠️ **SMC 结构提前证伪预警**：5m 发生看涨 CHoCH 且 5m/15m SuperTrend 双双翻多，建议现价 `{now:.2f}` 提前离场！"
-            elif (not order.get("be_moved")) and max_fav >= min(5.0, max(3.8, round(0.55 * risk, 2))) and now < entry - 1.5:
-                order["be_moved"] = True
-                order["current_sl"] = round(entry - 0.3, 2)
-                event_type = "BE_MOVE"
-                event_msg = f"🛡️ **推保本响铃：空单最低已探至 `{recent_low:.2f}`（浮盈 `+{max_fav:.1f}` 美金）**！请将止损移至成本位 **`{order['current_sl']:.2f}`** 锁死零风险！"
 
     if (not order_closed) and age_hours >= 6.0:
         order_closed = True
@@ -1167,11 +1157,11 @@ def evaluate_new_entry(data: dict) -> dict:
             "max_favorable": 0.0,
         }
 
-    # 任一硬性扣分(❌)存在时，时段/SMC加分不得把分数“救”到 80 分开仓线以上
+    # 任一硬性扣分(❌)存在时，时段/SMC加分不得把分数“救”到 75 分以上；最优开仓门槛为 70 分
     if any(f.startswith("❌") for f in factors) and not breakout_alert:
         score = min(score, 75)
     score = max(0, min(100, score))
-    should_notify = (score >= 80) or (breakout_alert is not None)
+    should_notify = (score >= 70) or (breakout_alert is not None)
 
     return {
         "mode": "IDLE_SCAN",
@@ -1240,12 +1230,12 @@ def send_feishu_card(webhook_url: str, res: dict):
         if res["breakout_alert"]:
             header_color = "red" if res["bias"] == "SHORT" else "green"
             title = f"🔔 黄金(XAUUSD) SMC关键结构真突破 | 现价 {now:.2f}"
-        elif score >= 80:
+        elif score >= 70:
             header_color = "green" if res["bias"] == "LONG" else "wathet"
-            title = f"🟢 黄金(XAUUSD) V7.1 六维高分狙击 ({score}分) | 现价 {now:.2f}"
+            title = f"🟢 黄金(XAUUSD) V7.2 六维高分狙击 ({score}分) | 现价 {now:.2f}"
         else:
             header_color = "grey"
-            title = f"📡 黄金(XAUUSD) V7.1 空仓量化诊断 ({score}分) | 现价 {now:.2f}"
+            title = f"📡 黄金(XAUUSD) V7.2 空仓量化诊断 ({score}分) | 现价 {now:.2f}"
 
         ev_txt = f"{smc5['last_event']['type']}@{smc5['last_event']['level']}" if smc5["last_event"] else "区间蓄势"
         sqz_txt = "🔴挤压蓄势中" if c5["sqz_on"] else ("🔥挤压刚释放!" if c5["sqz_fired"] else f"动量{c5['sqz_mom']:+.2f}")
@@ -1262,18 +1252,18 @@ def send_feishu_card(webhook_url: str, res: dict):
             body_lines.append(f"**位移突破**：**{res['breakout_alert']}**")
         body_lines.append(f"\n**🔬 六维因子核查**：\n{factors_md}")
 
-        if (score >= 80 or res["breakout_alert"]) and res["plan"]:
+        if (score >= 70 or res["breakout_alert"]) and res["plan"]:
             show_reset_btn = True
             p = res["plan"]
             body_lines.append(
-                f"\n**🎯 V7.1 唯一执行计划（已自动开启 SuperTrend+SMC 动态止盈追踪）**：\n"
+                f"\n**🎯 V7.2 唯一执行计划（已自动开启 SuperTrend+SMC 动态止盈追踪）**：\n"
                 f"• **顺势方向**：**{p['dir_cn']}**\n"
                 f"• **进场参考**：`{p['entry']}`（只设初始止损，勿挂死TP1全平限价单）\n"
                 f"• **机构防守止损**：`{p['sl']}`\n"
                 f"• **阶梯目标**：TP1 `{p['tp1']}` ➡️ TP2 `{p['tp2']}` ➡️ TP3 `{p['tp3']}`（`{p['rr']}`）"
             )
         else:
-            body_lines.append("\n**🛑 空仓指令**：当前六维共振未满80分且无SMC位移真突破，过滤噪音继续空仓等待。")
+            body_lines.append("\n**🛑 空仓指令**：当前六维共振未满70分且无SMC位移真突破，过滤噪音继续空仓等待。")
 
     elements = [{"tag": "markdown", "content": "\n".join(body_lines)}]
     if show_reset_btn:
