@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-XAUUSD (伦敦金) V8.0 极简顺势引擎 (15m定势 + 5m回踩/突破双扳机 + ATR动态移动止盈)
+XAUUSD (伦敦金) V8.1 极简顺势引擎 (15m定势 + 5m回踩/突破双扳机 + ATR动态移动止盈)
 - 运行时段：北京时间周一至周五 09:00 - 24:00（其余时段静默）
 - 核心原则：彻底清除互相打架的扣分堆砌；15m+5m 唯一决策，1H 仅作参考不拦单
   1) 15m 趋势锁：多头需 现价 > 15m EMA20 且 15m HMA9 > HMA21 且 HMA9 斜率向上（空头对称）
@@ -245,7 +245,7 @@ def save_state(state_file: str, state: dict):
         pass
 
 
-# ==================== 1. 空仓寻猎：V8.0 极简 15m+5m 顺势双扳机 ====================
+# ==================== 1. 空仓寻猎：V8.1 极简 15m+5m 顺势双扳机 ====================
 def evaluate_new_entry(data: dict) -> dict:
     m1, m5, m15, h1 = data["m1"], data["m5"], data["m15"], data["h1"]
     now = m1[-1]["close"]
@@ -258,9 +258,9 @@ def evaluate_new_entry(data: dict) -> dict:
     # 1H 仅作卡片参考显示，绝不拦单
     h1_ref = "多头参考" if c60["ema20"] >= c60["ema60"] else "空头参考"
 
-    # 15m 清晰方向锁（彻底防下跌中做多 / 上涨中做空）
-    m15_bull = (now > c15["ema20"]) and (c15["hma9"] > c15["hma21"]) and (c15["hma9"] > c15_p["hma9"])
-    m15_bear = (now < c15["ema20"]) and (c15["hma9"] < c15["hma21"]) and (c15["hma9"] < c15_p["hma9"])
+    # 15m 清晰方向锁（保留 EMA20 + HMA9 斜率，去掉慢线 HMA21 拖累以第一时间抓住 V 反启动）
+    m15_bull = (now > c15["ema20"]) and (c15["hma9"] > c15_p["hma9"])
+    m15_bear = (now < c15["ema20"]) and (c15["hma9"] < c15_p["hma9"])
 
     prev10_h = max(b["high"] for b in m5[-12:-2])
     prev10_l = min(b["low"] for b in m5[-12:-2])
@@ -478,7 +478,7 @@ def track_active_order(order: dict, data: dict) -> dict:
     }
 
 
-# ==================== 3. 飞书卡片推送 (V8.0) ====================
+# ==================== 3. 飞书卡片推送 (V8.1) ====================
 def send_feishu_card(webhook_url: str, res: dict):
     now_bjt = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
     now = res["now"]
@@ -493,7 +493,7 @@ def send_feishu_card(webhook_url: str, res: dict):
         ev = res["event_type"]
         show_btn = not res["order_closed"]
         color = "purple" if ev in ("TP1_TRAIL", "TP2_TRAIL") else ("green" if ev == "TP3_FINAL_WIN" else ("wathet" if ev in ("TRAIL_SL_UP", "TRAILING_STOP_WIN") else ("red" if ev == "SL_CLOSE" else "turquoise")))
-        title = f"🔔 黄金(XAUUSD) V8.0 在场{dl}追踪 | 现价 {now:.2f}"
+        title = f"🔔 黄金(XAUUSD) V8.1 在场{dl}追踪 | 现价 {now:.2f}"
         lines = [
             f"<at id=\"all\"></at> **时间**：`{now_bjt}` ｜ **建仓**：`{o['opened_time_bjt']}` **{o['entry_price']:.2f} {dl}**",
             f"**现价**：**{now:.2f}** ｜ **浮盈**：`{res['pnl_now']:+.2f} 美金`（最高 `+{res['max_fav']:.2f}`）",
@@ -505,12 +505,12 @@ def send_feishu_card(webhook_url: str, res: dict):
             o = res["new_order"]
             show_btn = True
             color = "green" if o["direction"] == "LONG" else "red"
-            title = f"🟢 黄金(XAUUSD) V8.0 顺势{'做多' if o['direction']=='LONG' else '做空'}信号 | 现价 {now:.2f}"
+            title = f"🟢 黄金(XAUUSD) V8.1 顺势{'做多' if o['direction']=='LONG' else '做空'}信号 | 现价 {now:.2f}"
             lines = [
                 f"<at id=\"all\"></at> **时间**：`{now_bjt}` ｜ **{res['m15_state']}** ｜ *(1H参考: {res['h1_ref']})*",
                 f"**触发扳机**：{res['trigger_reason']}",
                 f"**5m ATR(14)**：`{c5['atr14']}` ｜ **EMA20**：`{c5['ema20']}` ｜ **HMA9/21**：`{c5['hma9']}/{c5['hma21']}`",
-                f"\n**🎯 V8.0 顺势执行计划（只设初始止损，勿挂死TP1全平）**：\n"
+                f"\n**🎯 V8.1 顺势执行计划（只设初始止损，勿挂死TP1全平）**：\n"
                 f"• **方向**：**{'做多 (LONG)' if o['direction']=='LONG' else '做空 (SHORT)'}**\n"
                 f"• **进场价**：`{o['entry_price']:.2f}` 附近\n"
                 f"• **动态止损 (2×ATR)**：`{o['initial_sl']:.2f}` (风险 `{o['risk']:.1f}` 美金，按风险调仓位)\n"
@@ -518,7 +518,7 @@ def send_feishu_card(webhook_url: str, res: dict):
             ]
         else:
             color = "grey"
-            title = f"📡 黄金(XAUUSD) V8.0 空仓诊断 | 现价 {now:.2f}"
+            title = f"📡 黄金(XAUUSD) V8.1 空仓诊断 | 现价 {now:.2f}"
             lines = [
                 f"**时间**：`{now_bjt}` ｜ **{res['m15_state']}** ｜ *(1H参考: {res['h1_ref']})*",
                 f"**15m HMA9/21/EMA20**：`{c15['hma9']} / {c15['hma21']} / {c15['ema20']}`",
@@ -565,7 +565,7 @@ def build_manual_order(spec: str, data: dict) -> dict:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="XAUUSD V8.0 Pure Trend-Following Cloud Engine")
+    parser = argparse.ArgumentParser(description="XAUUSD V8.1 Pure Trend-Following Cloud Engine")
     parser.add_argument("--webhook", default=os.environ.get("FEISHU_WEBHOOK", ""))
     parser.add_argument("--force-test", action="store_true")
     parser.add_argument("--reset-order", action="store_true")
@@ -591,23 +591,23 @@ def main():
 
     if state.get("active_order"):
         res = track_active_order(state["active_order"], data)
-        print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V8.0持仓 stage={res['order'].get('stage',0)}] 现价:{res['now']:.2f} | 浮盈:{res['pnl_now']:+.2f} | 事件:{res['event_type']}")
+        print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V8.1持仓 stage={res['order'].get('stage',0)}] 现价:{res['now']:.2f} | 浮盈:{res['pnl_now']:+.2f} | 事件:{res['event_type']}")
         state["active_order"] = None if res["order_closed"] else res["order"]
         save_state(args.state_file, state)
         if args.force_test or res["should_notify"]:
             send_feishu_card(args.webhook, res)
-            print("飞书V8.0持仓推送成功")
+            print("飞书V8.1持仓推送成功")
         return
 
     res = evaluate_new_entry(data)
-    print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V8.0空仓] 现价:{res['now']:.2f} | {res['m15_state']} | 信号:{res['signal_dir']}")
+    print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V8.1空仓] 现价:{res['now']:.2f} | {res['m15_state']} | 信号:{res['signal_dir']}")
     if res["should_notify"] and res.get("new_order"):
         state["active_order"] = res["new_order"]
     save_state(args.state_file, state)
 
     if args.force_test or res["should_notify"]:
         send_feishu_card(args.webhook, res)
-        print("飞书V8.0推送成功")
+        print("飞书V8.1推送成功")
 
 
 if __name__ == "__main__":
