@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 
 BJT = timezone(timedelta(hours=8))
-SPREAD = 0.35
+SPREAD = 0.20
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -538,79 +538,82 @@ def evaluate_new_entry(data: dict, state: dict) -> dict:
                 break
 
     new_order = None
-    buf = max(0.90, 0.18 * atr5) + 0.20
+    buf = max(0.90, 0.18 * atr5) + 0.15
     min_5m_rk = max(6.00, 1.10 * atr5)
 
     if cand_dir == "LONG":
-        if not any(e_lim < btm <= e_lim + 0.85 * atr5 for btm, _, _, _ in bear_z15):
+        # 多单 BuyLimit 按 Ask (Bid + SPREAD 0.20) 触发，必须加上 +SPREAD 点差补偿防踏空！
+        entry_ask = round(e_lim + SPREAD, 2)
+        if not any(entry_ask < btm <= entry_ask + 0.85 * atr5 for btm, _, _, _ in bear_z15):
             sl_px = round(anchor_px - buf, 2)
-            rk = round(e_lim - sl_px, 2)
-            # 严格 5m 结构止损下限 max(6.0, 1.10*ATR5) ~ 12.00 美金（彻底杜绝 1m 级悬空窄止损！）
+            rk = round(entry_ask - sl_px, 2)
             if min_5m_rk <= rk <= 12.00 and now > anchor_px:
                 fr = max(0.50, 0.10 * atr5)
                 sh15, _ = get_confirmed_pivots(m15, 2, 2)
                 sh60, _ = get_confirmed_pivots(h1, 2, 2) if len(h1) >= 8 else ([], [])
                 pools = sorted(
-                    [(p, f"5m前高({p:.2f})") for _, p, _ in sh5[-8:] if p > e_lim]
-                    + [(p, f"15m前高({p:.2f})") for _, p, _ in sh15[-8:] if p > e_lim]
-                    + [(p, f"1H前高({p:.2f})") for _, p, _ in sh60[-6:] if p > e_lim]
-                    + ([(round(today_h, 2), f"日内高点({today_h:.2f})")] if today_h and today_h > e_lim else [])
-                    + ([(pdh, f"前日高PDH({pdh:.2f})")] if pdh and pdh > e_lim else []),
+                    [(p, f"5m前高({p:.2f})") for _, p, _ in sh5[-8:] if p > entry_ask]
+                    + [(p, f"15m前高({p:.2f})") for _, p, _ in sh15[-8:] if p > entry_ask]
+                    + [(p, f"1H前高({p:.2f})") for _, p, _ in sh60[-6:] if p > entry_ask]
+                    + ([(round(today_h, 2), f"日内高点({today_h:.2f})")] if today_h and today_h > entry_ask else [])
+                    + ([(pdh, f"前日高PDH({pdh:.2f})")] if pdh and pdh > entry_ask else []),
                     key=lambda x: x[0],
                 )
                 tp1, tp_lbl = None, ""
                 for raw_p, lbl in pools:
                     c_tp = round(raw_p - fr, 2)
-                    if e_lim + 1.25 * rk <= c_tp <= e_lim + 3.00 * rk:
+                    if entry_ask + 1.25 * rk <= c_tp <= entry_ask + 3.00 * rk:
                         tp1, tp_lbl = c_tp, f"{lbl}缩进{fr:.2f}"
                         break
                 if tp1 is None:
-                    tp1, tp_lbl = round(e_lim + 1.75 * rk, 2), "顺势波段1.75R目标"
+                    tp1, tp_lbl = round(entry_ask + 1.75 * rk, 2), "顺势波段1.75R目标"
 
-                e_max = round(min(sl_px + 12.0, 0.5 * (tp1 + sl_px), e_lim + 0.30 * atr5), 2)
+                e_max = round(min(sl_px + 12.0, 0.5 * (tp1 + sl_px), entry_ask + 0.30 * atr5), 2)
                 if now <= e_max + 2.5:
                     new_order = {
-                        "direction": "LONG", "entry_price": e_lim, "e_max": e_max, "current_sl": sl_px, "tp1_price": tp1,
+                        "direction": "LONG", "entry_price": entry_ask, "e_max": e_max, "current_sl": sl_px, "tp1_price": tp1,
                         "risk": rk, "anchor": anchor_px, "atr5": atr5, "zone_id": None,
-                        "trigger_desc": desc, "tp_basis": tp_lbl,
+                        "trigger_desc": f"{desc} (已含+{SPREAD:.2f}买价点差补偿)", "tp_basis": tp_lbl,
                         "opened_time_bjt": now_dt.strftime("%Y-%m-%d %H:%M"),
-                        "valid_until_bjt": (now_dt + timedelta(minutes=15)).strftime("%H:%M"),
+                        "valid_until_bjt": (now_dt + timedelta(minutes=20)).strftime("%H:%M"),
                         "entry_bar_time": m1[-1]["time"], "last_checked_bar_time": m1[-1]["time"],
                     }
 
     elif cand_dir == "SHORT":
-        if not any(e_lim - 0.85 * atr5 <= top < e_lim for _, top, _, _ in bull_z15):
-            sl_px = round(anchor_px + buf, 2)
-            rk = round(sl_px - e_lim, 2)
+        # 空单 SellLimit 按 Bid 触发；但空单 SL 与 TP1 按 Ask (Bid + SPREAD 0.20) 触发，必须加上 +SPREAD 点差补偿！
+        entry_bid = round(e_lim, 2)
+        if not any(entry_bid - 0.85 * atr5 <= top < entry_bid for _, top, _, _ in bull_z15):
+            sl_px = round(anchor_px + buf + SPREAD, 2)
+            rk = round(sl_px - entry_bid, 2)
             if min_5m_rk <= rk <= 12.00 and now < anchor_px:
-                fr = max(0.50, 0.10 * atr5) + 0.30
+                fr = max(0.50, 0.10 * atr5) + SPREAD
                 _, sl15 = get_confirmed_pivots(m15, 2, 2)
                 _, sl60 = get_confirmed_pivots(h1, 2, 2) if len(h1) >= 8 else ([], [])
                 pools = sorted(
-                    [(p, f"5m前低({p:.2f})") for _, p, _ in sl5[-8:] if p < e_lim]
-                    + [(p, f"15m前低({p:.2f})") for _, p, _ in sl15[-8:] if p < e_lim]
-                    + [(p, f"1H前低({p:.2f})") for _, p, _ in sl60[-6:] if p < e_lim]
-                    + ([(round(today_l, 2), f"日内低点({today_l:.2f})")] if today_l and today_l < e_lim else [])
-                    + ([(pdl, f"前日低PDL({pdl:.2f})")] if pdl and pdl < e_lim else []),
+                    [(p, f"5m前低({p:.2f})") for _, p, _ in sl5[-8:] if p < entry_bid]
+                    + [(p, f"15m前低({p:.2f})") for _, p, _ in sl15[-8:] if p < entry_bid]
+                    + [(p, f"1H前低({p:.2f})") for _, p, _ in sl60[-6:] if p < entry_bid]
+                    + ([(round(today_l, 2), f"日内低点({today_l:.2f})")] if today_l and today_l < entry_bid else [])
+                    + ([(pdl, f"前日低PDL({pdl:.2f})")] if pdl and pdl < entry_bid else []),
                     key=lambda x: -x[0],
                 )
                 tp1, tp_lbl = None, ""
                 for raw_p, lbl in pools:
                     c_tp = round(raw_p + fr, 2)
-                    if e_lim - 3.00 * rk <= c_tp <= e_lim - 1.25 * rk:
-                        tp1, tp_lbl = c_tp, f"{lbl}缩进{fr:.2f}"
+                    if entry_bid - 3.00 * rk <= c_tp <= entry_bid - 1.25 * rk:
+                        tp1, tp_lbl = c_tp, f"{lbl}缩进{fr:.2f}(含点差)"
                         break
                 if tp1 is None:
-                    tp1, tp_lbl = round(e_lim - 1.75 * rk, 2), "顺势波段1.75R目标"
+                    tp1, tp_lbl = round(entry_bid - 1.75 * rk, 2), "顺势波段1.75R目标"
 
-                e_max = round(max(sl_px - 12.0, 0.5 * (tp1 + sl_px), e_lim - 0.30 * atr5), 2)
+                e_max = round(max(sl_px - 12.0, 0.5 * (tp1 + sl_px), entry_bid - 0.30 * atr5), 2)
                 if now >= e_max - 2.5:
                     new_order = {
-                        "direction": "SHORT", "entry_price": e_lim, "e_max": e_max, "current_sl": sl_px, "tp1_price": tp1,
+                        "direction": "SHORT", "entry_price": entry_bid, "e_max": e_max, "current_sl": sl_px, "tp1_price": tp1,
                         "risk": rk, "anchor": anchor_px, "atr5": atr5, "zone_id": None,
-                        "trigger_desc": desc, "tp_basis": tp_lbl,
+                        "trigger_desc": f"{desc} (SL/TP已含+{SPREAD:.2f}点差补偿)", "tp_basis": tp_lbl,
                         "opened_time_bjt": now_dt.strftime("%Y-%m-%d %H:%M"),
-                        "valid_until_bjt": (now_dt + timedelta(minutes=15)).strftime("%H:%M"),
+                        "valid_until_bjt": (now_dt + timedelta(minutes=20)).strftime("%H:%M"),
                         "entry_bar_time": m1[-1]["time"], "last_checked_bar_time": m1[-1]["time"],
                     }
 
