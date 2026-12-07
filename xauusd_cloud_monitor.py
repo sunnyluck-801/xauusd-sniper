@@ -503,13 +503,13 @@ def evaluate_new_entry(data: dict, state: dict) -> dict:
             if 0.10 <= dp <= max_sweep and cl_prev["close"] >= ref_px and cl["close"] > cl_prev["high"] and cl["close"] > cl["open"]:
                 cand_dir = "LONG"
                 e_lim = round(min(cl["close"], cl["low"] + 0.60 * rng), 2)
-                anchor_px = low2
+                anchor_px = min(sl5[-1][1], low2)
                 desc = f"刺破{lbl}收回 + 次K破高确认"
                 break
             if 0.10 <= dc <= max_sweep and cl["close"] > ref_px and cl["close"] > cl["open"] and lw >= 0.40 * rng and (cl["close"] - cl["low"]) >= 0.60 * rng:
                 cand_dir = "LONG"
                 e_lim = round(min(cl["close"], cl["low"] + 0.60 * rng), 2)
-                anchor_px = low2
+                anchor_px = min(sl5[-1][1], low2)
                 desc = f"单针刺破{lbl}长下影强势收回"
                 break
 
@@ -527,25 +527,26 @@ def evaluate_new_entry(data: dict, state: dict) -> dict:
             if 0.10 <= dp <= max_sweep and cl_prev["close"] <= ref_px and cl["close"] < cl_prev["low"] and cl["close"] < cl["open"]:
                 cand_dir = "SHORT"
                 e_lim = round(max(cl["close"], cl["high"] - 0.60 * rng), 2)
-                anchor_px = high2
+                anchor_px = max(sh5[-1][1], high2)
                 desc = f"刺破{lbl}收回 + 次K破低确认"
                 break
             if 0.10 <= dc <= max_sweep and cl["close"] < ref_px and cl["close"] < cl["open"] and uw >= 0.40 * rng and (cl["high"] - cl["close"]) >= 0.60 * rng:
                 cand_dir = "SHORT"
                 e_lim = round(max(cl["close"], cl["high"] - 0.60 * rng), 2)
-                anchor_px = high2
+                anchor_px = max(sh5[-1][1], high2)
                 desc = f"单针刺破{lbl}长上影强势收回"
                 break
 
     new_order = None
-    buf = max(0.85, 0.15 * atr5) + 0.20
+    buf = max(0.90, 0.18 * atr5) + 0.20
+    min_5m_rk = max(6.00, 1.10 * atr5)
 
     if cand_dir == "LONG":
         if not any(e_lim < btm <= e_lim + 0.85 * atr5 for btm, _, _, _ in bear_z15):
             sl_px = round(anchor_px - buf, 2)
             rk = round(e_lim - sl_px, 2)
-            # 黄金止损区间 [5.20, 12.00] 美金（过滤 <5.2 美金窄毛刺损，恢复 12.0 美金上限）
-            if 5.20 <= rk <= 12.00 and now > anchor_px:
+            # 严格 5m 结构止损下限 max(6.0, 1.10*ATR5) ~ 12.00 美金（彻底杜绝 1m 级悬空窄止损！）
+            if min_5m_rk <= rk <= 12.00 and now > anchor_px:
                 fr = max(0.50, 0.10 * atr5)
                 sh15, _ = get_confirmed_pivots(m15, 2, 2)
                 sh60, _ = get_confirmed_pivots(h1, 2, 2) if len(h1) >= 8 else ([], [])
@@ -581,7 +582,7 @@ def evaluate_new_entry(data: dict, state: dict) -> dict:
         if not any(e_lim - 0.85 * atr5 <= top < e_lim for _, top, _, _ in bull_z15):
             sl_px = round(anchor_px + buf, 2)
             rk = round(sl_px - e_lim, 2)
-            if 5.20 <= rk <= 12.00 and now < anchor_px:
+            if min_5m_rk <= rk <= 12.00 and now < anchor_px:
                 fr = max(0.50, 0.10 * atr5) + 0.30
                 _, sl15 = get_confirmed_pivots(m15, 2, 2)
                 _, sl60 = get_confirmed_pivots(h1, 2, 2) if len(h1) >= 8 else ([], [])
@@ -668,17 +669,23 @@ def track_active_order(order: dict, data: dict, state: dict) -> dict:
             closed_reason = "MIDNIGHT_FLAT"
             exit_px = round(now - SPREAD / 2.0, 2) if d == "LONG" else round(now + SPREAD / 2.0, 2)
         else:
-            body = abs(cl["close"] - cl["open"])
+            # 明确 1m vs 3m vs 5m 边界：单根 1m 插针绝不平仓；必须连续 3 根已收盘 1m (满3分钟) 或 1 根完整已收盘 5m 大实体越界才主动撤退！
+            body5 = abs(cl["close"] - cl["open"])
             rem_space = ((now - sl) if d == "LONG" else (sl - now)) / max(0.5, rk)
+            m1_closed3 = m1[-4:-1] if len(m1) >= 4 else []
             if rem_space >= 0.35:
                 if d == "LONG":
-                    th = anchor - 0.20 * atr5
-                    if cl["close"] < th and ((cl["close"] < cl["open"] and body >= 0.55 * atr5) or cl_prev["close"] < th):
-                        closed_reason, exit_px = "STRUCT_BAILOUT", round(now - SPREAD / 2.0, 2)
+                    th = anchor - 0.25 * atr5
+                    m3_ok = (len(m1_closed3) == 3) and all(x["close"] < th for x in m1_closed3)
+                    m5_ok = (cl["close"] < th) and (cl["close"] < cl["open"]) and (body5 >= 0.55 * atr5)
+                    if m3_ok or m5_ok:
+                        closed_reason, exit_px = "STRUCT_BAILOUT_3M_5M", round(now - SPREAD / 2.0, 2)
                 else:
-                    th = anchor + 0.20 * atr5
-                    if cl["close"] > th and ((cl["close"] > cl["open"] and body >= 0.55 * atr5) or cl_prev["close"] > th):
-                        closed_reason, exit_px = "STRUCT_BAILOUT", round(now + SPREAD / 2.0, 2)
+                    th = anchor + 0.25 * atr5
+                    m3_ok = (len(m1_closed3) == 3) and all(x["close"] > th for x in m1_closed3)
+                    m5_ok = (cl["close"] > th) and (cl["close"] > cl["open"]) and (body5 >= 0.55 * atr5)
+                    if m3_ok or m5_ok:
+                        closed_reason, exit_px = "STRUCT_BAILOUT_3M_5M", round(now + SPREAD / 2.0, 2)
 
     stats_bundle = None
     if closed_reason is not None:
