@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-XAUUSD (伦敦金) V11.0 全时段实战引擎 (08:00-24:00 BJT | 0.01手极简括号单 + 自动战绩账本)
+XAUUSD (伦敦金) V11.3 全时段实战引擎 (08:00-24:00 BJT | 0.01手极简括号单 + 自动战绩账本)
 - 运行时段：北京时间周一至周五 08:00 - 24:00 全时段无盘中封锁（23:40后停开新单，23:50清场防隔夜）
-- 宏观防护：仅保留非农(NFP)/CPI/FOMC/PCE 核心一级数据前后 15 分钟静默防护（T-3m 平在场单防秒级跳空）
-- 五大实战升级（经 12.01-12.07 全样本验证 PF=2.77）：
-  1) 修复 15m 转向滞后：15m EMA9/EMA20 因果共振 + 分型结构双驱动，并设 2.4*ATR15 超跌/超涨防追末端锁；
-  2) 精准扫流动性收回：刺破门槛优化为 [0.10, max(4.0, 0.75*ATR5)]，抓准双顶/双底微刺破反转；
-  3) 黄金止损带 [5.20, 12.00] 美金：剔除 <5.2 美金易被毛刺秒扫的窄止损废单，恢复 12.0 美金上限；
-  4) 真实池缩进 TP1 + 破高/破低 1.75R 顺势目标：破多日极值无左侧阻力池时不再踏空主升/主跌浪；
-  5) 自动化逐单(#1,#2...) / 今日 / 本周 / 累计 60 笔战绩账本。
+- 宏观防护：仅保留非农(NFP)/CPI/FOMC/PCE 核心一级数据前后 15 分钟静默防护（T-4m 平在场单防秒级跳空）
+- V11.3 核心纪律：15m ER12<0.25 震荡锁 + 15m EMA20 侧向一票否决 + 5m 台阶逼空过滤 + 5m 止损带 [max(6.0, 1.10*ATR5), 12.0] 美金 + 0.20 点差补偿 + 15m 趋势反转立即离场。
 """
 
 import argparse
@@ -760,12 +755,12 @@ def send_feishu_card(webhook_url: str, res: dict):
             sb = res["stats_bundle"]
             out = sb["record"]["outcome"]
             color = "green" if out == "胜" else ("red" if out == "负" else "grey")
-            title = f"{'🏆' if out=='胜' else '🔔'} 黄金 V11.0 结单战报 #{sb['record']['seq']} [{out}] | {sb['record']['pnl_usd']:+.2f}美金"
+            title = f"{'🏆' if out=='胜' else '🔔'} 黄金 V11.3 结单战报 #{sb['record']['seq']} [{out}] | {sb['record']['pnl_usd']:+.2f}美金"
             lines = [f"<at id=\"all\"></at> **结算时间**：`{now_bjt}` ｜ **现价**：`{now:.2f}`", "", format_ledger_summary(sb)]
         else:
             show_btn = True
             color = "turquoise"
-            title = f"📡 黄金 V11.0 持仓巡检 ({dl}) | 现价 {now:.2f}"
+            title = f"📡 黄金 V11.3 持仓巡检 ({dl}) | 现价 {now:.2f}"
             lines = [
                 f"**时间**：`{now_bjt}` ｜ **建仓**：`{o['opened_time_bjt']}` **{o['entry_price']:.2f} {dl}**",
                 f"**现价**：`{now:.2f}` ｜ **浮盈**：`{res['pnl_now']:+.2f} 美金`",
@@ -779,24 +774,24 @@ def send_feishu_card(webhook_url: str, res: dict):
             color = "green" if o["direction"] == "LONG" else "red"
             dl = "做多 LONG" if o["direction"] == "LONG" else "做空 SHORT"
             rr = round(abs(o["tp1_price"] - o["entry_price"]) / o["risk"], 2)
-            title = f"{'🟢' if o['direction']=='LONG' else '🔴'} 黄金 V11.0 限价挂单卡 (0.01手) | {dl}"
+            title = f"{'🟢' if o['direction']=='LONG' else '🔴'} 黄金 V11.3 限价挂单卡 (含0.20点差) | {dl}"
             lines = [
                 f"<at id=\"all\"></at> **`{o['direction']} | 限价 {o['entry_price']:.2f} | 放弃价 {o['e_max']:.2f} | SL {o['current_sl']:.2f} | TP1 {o['tp1_price']:.2f} | 有效至 {o['valid_until_bjt']}`**",
                 f"\n**时间**：`{now_bjt}` ｜ **现价**：`{now:.2f}` ｜ **{res['ms_label']}**",
-                f"• **手数模式**：`0.01` 手括号单（一次挂齐限价 + 服务器 SL + 服务器 TP1，**盘中零手动改单**）",
+                f"• **手数模式**：`0.01` 手括号单（已含 `0.20` 点差补偿，一次挂齐限价 + 服务器 SL + 服务器 TP1）",
                 f"• **入场依据**：{o['trigger_desc']}",
-                f"• **结构止损**：`{o['current_sl']:.2f}`（风险 **`{o['risk']:.2f}` 美金 ∈ [5.2, 12.0]**）",
+                f"• **5m结构止损**：`{o['current_sl']:.2f}`（风险 **`{o['risk']:.2f}` 美金 ∈ [6.0, 12.0]**）",
                 f"• **止盈目标**：`{o['tp1_price']:.2f}`（`{o['tp_basis']}`，盈亏比 **`{rr:.2f}R`**）",
-                f"• **防追纪律**：若现价已越过放弃价 **`{o['e_max']:.2f}`** 或 15 分钟未成交，直接撤单放弃！",
+                f"• **防追纪律**：若现价已越过放弃价 **`{o['e_max']:.2f}`** 或 20 分钟未成交，直接撤单放弃！",
             ]
         else:
             color = "grey"
-            title = f"📡 黄金 V11.0 全时段空仓自检 (08:00-24:00) | 现价 {now:.2f}"
+            title = f"📡 黄金 V11.3 全时段空仓自检 (08:00-24:00) | 现价 {now:.2f}"
             tot = len(res["state"].get("trade_ledger", []))
             lines = [
                 f"**时间**：`{now_bjt}` ｜ **{res['ms_label']}** ｜ **累计账本**：`{tot} / 60` 笔",
                 f"**已收盘 15m EMA9/20**：`{res['m15_cl']['ema9']:.2f} / {res['m15_cl']['ema20']:.2f}` ｜ **5m ATR14**：`{res['cl']['atr14']:.2f}`",
-                f"\n**🛑 空仓待命**：{res['block_reason'] or '08:00-24:00 全时段盯盘中，等待顺势扫流动性收回形态（止损严格 5.2~12.0 美金）。'}",
+                f"\n**🛑 空仓待命**：{res['block_reason'] or '08:00-24:00 全时段盯盘中，等待顺势扫流动性收回形态（5m止损严格 6.0~12.0 美金）。'}",
             ]
 
     elements = [{"tag": "markdown", "content": "\n".join(lines)}]
@@ -830,7 +825,7 @@ def build_manual_order(spec: str, data: dict) -> dict:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="XAUUSD V11.0 08:00-24:00 Full-Window Cloud Monitor")
+    parser = argparse.ArgumentParser(description="XAUUSD V11.3 08:00-24:00 Full-Window Cloud Monitor")
     parser.add_argument("--webhook", default=os.environ.get("FEISHU_WEBHOOK", ""))
     parser.add_argument("--force-test", action="store_true")
     parser.add_argument("--reset-order", action="store_true")
@@ -857,23 +852,23 @@ def main():
 
     if state.get("active_order"):
         res = track_active_order(state["active_order"], data, state)
-        print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V11.0持仓] 现价:{res['now']:.2f} | 浮盈:{res['pnl_now']:+.2f} | 结单:{res['closed_reason']}")
+        print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V11.3持仓] 现价:{res['now']:.2f} | 浮盈:{res['pnl_now']:+.2f} | 结单:{res['closed_reason']}")
         state["active_order"] = None if res["order_closed"] else res["order"]
         save_state(args.state_file, state)
         if args.webhook and (args.force_test or res["should_notify"]):
             send_feishu_card(args.webhook, res)
-            print("飞书 V11.0 持仓/战报推送成功")
+            print("飞书 V11.3 持仓/战报推送成功")
         return
 
     res = evaluate_new_entry(data, state)
-    print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V11.0空仓] 现价:{res['now']:.2f} | {res['ms_label']} | 信号:{bool(res.get('new_order'))} | 拦截:{res.get('block_reason') or '无'}")
+    print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V11.3空仓] 现价:{res['now']:.2f} | {res['ms_label']} | 信号:{bool(res.get('new_order'))} | 拦截:{res.get('block_reason') or '无'}")
     if res["should_notify"] and res.get("new_order"):
         state["active_order"] = res["new_order"]
     save_state(args.state_file, state)
 
     if args.webhook and (args.force_test or res["should_notify"]):
         send_feishu_card(args.webhook, res)
-        print("飞书 V11.0 推送成功")
+        print("飞书 V11.3 推送成功")
 
 
 if __name__ == "__main__":
