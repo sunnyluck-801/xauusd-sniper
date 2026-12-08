@@ -403,6 +403,11 @@ def get_15m_regime(closed_15: list):
         state = "BULL"
     elif c15["close"] < c15["ema20"] and c15["ema9"] < c15["ema20"]:
         state = "BEAR"
+    # 严禁逆 15m EMA20 方向开单（防止 15m 已站回 EMA20 上方仍沿用旧分型记忆开空！）
+    if state == "BEAR" and c15["close"] >= c15["ema20"]:
+        state = "NEUTRAL"
+    if state == "BULL" and c15["close"] <= c15["ema20"]:
+        state = "NEUTRAL"
     return state, (c15["er12"] < 0.25)
 
 
@@ -490,13 +495,16 @@ def evaluate_new_entry(data: dict, state: dict) -> dict:
     rng = max(0.01, cl["high"] - cl["low"])
 
     if ms_15 == "BULL" and (not overext_bull) and sl5:
+        cl_p2 = m5[-3] if len(m5) >= 3 else cl_prev
         low2 = min(cl["low"], cl_prev["low"])
-        refs = [(p, f"5m前低({p:.2f})") for _, p, _ in sl5[-5:]]
+        # 恢复 ER12 < 0.25 震荡箱体锁：横盘震荡市禁止在箱体肚子中间扫 5m 小低点！
+        refs = [(p, f"5m前低({p:.2f})") for _, p, _ in sl5[-5:]] if (not is_chop) else []
         if asia_l:
             refs.append((round(asia_l, 2), f"亚盘低点({asia_l:.2f})"))
         if pdl:
             refs.append((pdl, f"前日低PDL({pdl:.2f})"))
 
+        bear_staircase = (cl_p2["high"] > cl_prev["high"]) and (cl["high"] < cl_p2["high"]) and (cl["close"] <= cl_prev["high"])
         for ref_px, lbl in reversed(refs):
             dp, dc = ref_px - cl_prev["low"], ref_px - cl["low"]
             lw = min(cl["open"], cl["close"]) - cl["low"]
@@ -506,21 +514,23 @@ def evaluate_new_entry(data: dict, state: dict) -> dict:
                 anchor_px = min(sl5[-1][1], low2)
                 desc = f"刺破{lbl}收回 + 次K破高确认"
                 break
-            if 0.10 <= dc <= max_sweep and cl["close"] > ref_px and cl["close"] > cl["open"] and lw >= 0.40 * rng and (cl["close"] - cl["low"]) >= 0.60 * rng:
+            if (not bear_staircase) and 0.10 <= dc <= max_sweep and cl["close"] > ref_px and cl["close"] > cl["open"] and cl["close"] > max(cl_prev["open"], cl_prev["close"]) and lw >= 0.40 * rng and (cl["close"] - cl["low"]) >= 0.60 * rng:
                 cand_dir = "LONG"
                 e_lim = round(min(cl["close"], cl["low"] + 0.60 * rng), 2)
                 anchor_px = min(sl5[-1][1], low2)
-                desc = f"单针刺破{lbl}长下影强势收回"
+                desc = f"单针刺破{lbl}吞没强势收回"
                 break
 
     elif ms_15 == "BEAR" and (not overext_bear) and sh5:
+        cl_p2 = m5[-3] if len(m5) >= 3 else cl_prev
         high2 = max(cl["high"], cl_prev["high"])
-        refs = [(p, f"5m前高({p:.2f})") for _, p, _ in sh5[-5:]]
+        refs = [(p, f"5m前高({p:.2f})") for _, p, _ in sh5[-5:]] if (not is_chop) else []
         if asia_h:
             refs.append((round(asia_h, 2), f"亚盘高点({asia_h:.2f})"))
         if pdh:
             refs.append((pdh, f"前日高PDH({pdh:.2f})"))
 
+        bull_staircase = (cl_p2["low"] < cl_prev["low"]) and (cl["low"] > cl_p2["low"]) and (cl["close"] >= cl_prev["low"])
         for ref_px, lbl in reversed(refs):
             dp, dc = cl_prev["high"] - ref_px, cl["high"] - ref_px
             uw = cl["high"] - max(cl["open"], cl["close"])
@@ -530,11 +540,11 @@ def evaluate_new_entry(data: dict, state: dict) -> dict:
                 anchor_px = max(sh5[-1][1], high2)
                 desc = f"刺破{lbl}收回 + 次K破低确认"
                 break
-            if 0.10 <= dc <= max_sweep and cl["close"] < ref_px and cl["close"] < cl["open"] and uw >= 0.40 * rng and (cl["high"] - cl["close"]) >= 0.60 * rng:
+            if (not bull_staircase) and 0.10 <= dc <= max_sweep and cl["close"] < ref_px and cl["close"] < cl["open"] and cl["close"] < min(cl_prev["open"], cl_prev["close"]) and uw >= 0.40 * rng and (cl["high"] - cl["close"]) >= 0.60 * rng:
                 cand_dir = "SHORT"
                 e_lim = round(max(cl["close"], cl["high"] - 0.60 * rng), 2)
                 anchor_px = max(sh5[-1][1], high2)
-                desc = f"单针刺破{lbl}长上影强势收回"
+                desc = f"单针刺破{lbl}吞没强势收回"
                 break
 
     new_order = None
@@ -664,12 +674,17 @@ def track_active_order(order: dict, data: dict, state: dict) -> dict:
                 break
 
     _, ev_flat, ev_name = check_macro_events_15m(now_dt)
+    ms15_now, _ = get_15m_regime(data["m15"])
     if closed_reason is None:
         if ev_flat:
             closed_reason = f"EVENT_FLAT({ev_name})"
             exit_px = round(now - SPREAD / 2.0, 2) if d == "LONG" else round(now + SPREAD / 2.0, 2)
         elif now_dt.hour == 23 and now_dt.minute >= 50:
             closed_reason = "MIDNIGHT_FLAT"
+            exit_px = round(now - SPREAD / 2.0, 2) if d == "LONG" else round(now + SPREAD / 2.0, 2)
+        elif (d == "LONG" and ms15_now == "BEAR") or (d == "SHORT" and ms15_now == "BULL"):
+            # 15m 主趋势已正式翻向对立面，立即撤退不死等硬止损！
+            closed_reason = "TREND_FLIP_15M"
             exit_px = round(now - SPREAD / 2.0, 2) if d == "LONG" else round(now + SPREAD / 2.0, 2)
         else:
             # 明确 1m vs 3m vs 5m 边界：单根 1m 插针绝不平仓；必须连续 3 根已收盘 1m (满3分钟) 或 1 根完整已收盘 5m 大实体越界才主动撤退！
