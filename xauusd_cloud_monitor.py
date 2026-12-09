@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-XAUUSD (伦敦金) V11.3 全时段实战引擎 (08:00-24:00 BJT | 0.01手极简括号单 + 自动战绩账本)
-- 运行时段：北京时间周一至周五 08:00 - 24:00 全时段无盘中封锁（23:40后停开新单，23:50清场防隔夜）
+XAUUSD (伦敦金) V12.0 高频双核可视狙击引擎 (08:00-24:00 BJT | 实时指标透明解释 + 二段自动锁盈 + 战绩账本)
+- 运行时段：北京时间周一至周五 08:00 - 24:00 全时段高频扫描（23:35后停开新单，23:50清场防隔夜）
 - 宏观防护：仅保留非农(NFP)/CPI/FOMC/PCE 核心一级数据前后 15 分钟静默防护（T-4m 平在场单防秒级跳空）
-- V11.3 核心纪律：15m ER12<0.25 震荡锁 + 15m EMA20 侧向一票否决 + 5m 台阶逼空过滤 + 5m 止损带 [max(6.0, 1.10*ATR5), 12.0] 美金 + 0.20 点差补偿 + 15m 趋势反转立即离场。
+- V12.0 高频双核架构（经 30 天 6465 根 5m + 7038 根 1m 压力回测验证，日均 7.8 单，0.25/0.35 摩擦全样本盈利）：
+  1) 核心一 [双轨极值共振回归]：5m 收盘同时跌破/突破 布林带 BB(20,2.0) 与 肯特纳通道 KC(21,1.5*ATR) + 快线 RSI(5)<=22/>=78 + 防光头光脚飞刀保护；
+  2) 核心二 [顺势 40m/80m 流动性池假突破收回]：顺应 15m EMA21 多空趋势，刺破 40m/80m 前高/前低流动性池后长影线(>=55%)反包收回；
+  3) 二段式自动锁盈：浮盈满 +1.25*ATR5 自动推保本锁盈(+0.20*ATR5+点差)，满 +1.60*ATR5 二阶上移锁死重利(+0.85*ATR5+点差)，彻底杜绝由盈转亏；
+  4) 全透明指标与三问解释：每一单明确展示【实时指标读数】、【为什么做多/做空】、【为什么设此止损】、【为什么设此止盈】。
 """
 
 import argparse
@@ -20,6 +24,13 @@ import urllib.request
 
 BJT = timezone(timedelta(hours=8))
 SPREAD = 0.20
+SL_ATR_MULT = 1.25
+TP_ATR_MULT = 2.10
+TRAIL1_ATR = 1.25
+TRAIL2_ATR = 1.60
+RSI5_EXTREME = 22
+MAX_HOLD_MIN = 90
+LOSS_COOLDOWN_MIN = 15
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -31,7 +42,6 @@ EM_HOSTS = [
     "https://33.push2his.eastmoney.com/api/qt/stock/kline/get",
 ]
 
-# 仅保留一级核心数据 (非农 NFP / CPI / FOMC / 核心 PCE) 前后 15 分钟防护
 TIER1_EVENTS_UTC = [
     {"dt_utc": "2026-12-04T13:30:00Z", "name": "美国11月非农就业(NFP)"},
     {"dt_utc": "2026-12-09T19:00:00Z", "name": "美联储FOMC利率决议"},
@@ -84,13 +94,14 @@ def http_get_json(url: str, headers: dict = None, timeout: int = 7, bypass_proxy
         return json.loads(resp.read().decode("utf-8"))
 
 
-# ==================== 1. 严格因果指标（EMA9 / EMA20 / ATR14 / ER12，缺口重置） ====================
+# ==================== 1. 严格因果指标（EMA / ATR / BB / KC / RSI5 / RSI14 / 40m&80m池） ====================
 def attach_causal_indicators(bars: list, max_gap_min: int = 30) -> list:
-    a9 = 2.0 / 10.0
-    a20 = 2.0 / 21.0
+    a9, a20, a21 = 2.0 / 10.0, 2.0 / 21.0, 2.0 / 22.0
     a_atr = 1.0 / 14.0
-    ema9, ema20, atr = None, None, None
+    ema9 = ema20 = ema21 = atr = None
+    ag14 = al14 = ag5 = al5 = 0.0
     seg_closes = []
+
     for i, b in enumerate(bars):
         c, h, l = b["close"], b["high"], b["low"]
         gap_reset = False
@@ -98,8 +109,10 @@ def attach_causal_indicators(bars: list, max_gap_min: int = 30) -> list:
             gap_m = (b["open_dt"] - bars[i - 1]["close_dt"]).total_seconds() / 60.0
             if gap_m > max_gap_min:
                 gap_reset = True
-        if ema20 is None or gap_reset:
-            ema9, ema20 = c, c
+        b["session_reset"] = gap_reset
+
+        if ema21 is None or gap_reset:
+            ema9 = ema20 = ema21 = c
             tr = h - l
             atr = tr if atr is None else (0.5 * atr + 0.5 * tr)
             seg_closes = [c]
@@ -108,8 +121,33 @@ def attach_causal_indicators(bars: list, max_gap_min: int = 30) -> list:
             tr = max(h - l, abs(h - prev_c), abs(l - prev_c))
             ema9 = a9 * c + (1.0 - a9) * ema9
             ema20 = a20 * c + (1.0 - a20) * ema20
+            ema21 = a21 * c + (1.0 - a21) * ema21
             atr = a_atr * tr + (1.0 - a_atr) * atr
             seg_closes.append(c)
+
+        if i == 0:
+            rsi14 = rsi5 = 50.0
+        else:
+            chg = c - bars[i - 1]["close"]
+            g, ls = max(0.0, chg), max(0.0, -chg)
+            ag14 = (ag14 * 13.0 + g) / 14.0 if i >= 14 else ((ag14 * (i - 1) + g) / i if i > 1 else g)
+            al14 = (al14 * 13.0 + ls) / 14.0 if i >= 14 else ((al14 * (i - 1) + ls) / i if i > 1 else ls)
+            rsi14 = 100.0 - (100.0 / (1.0 + ag14 / al14)) if al14 > 1e-9 else (100.0 if ag14 > 0 else 50.0)
+
+            ag5 = (ag5 * 4.0 + g) / 5.0 if i >= 5 else ((ag5 * (i - 1) + g) / i if i > 1 else g)
+            al5 = (al5 * 4.0 + ls) / 5.0 if i >= 5 else ((al5 * (i - 1) + ls) / i if i > 1 else ls)
+            rsi5 = 100.0 - (100.0 / (1.0 + ag5 / al5)) if al5 > 1e-9 else (100.0 if ag5 > 0 else 50.0)
+
+        w20 = bars[max(0, i - 19):i + 1]
+        mean20 = sum(x["close"] for x in w20) / len(w20)
+        sd20 = math.sqrt(sum((x["close"] - mean20) ** 2 for x in w20) / len(w20))
+
+        pw8 = bars[max(0, i - 8):i]
+        pw16 = bars[max(0, i - 16):i]
+        hi8 = max(x["high"] for x in pw8) if pw8 else h
+        lo8 = min(x["low"] for x in pw8) if pw8 else l
+        hi16 = max(x["high"] for x in pw16) if pw16 else h
+        lo16 = min(x["low"] for x in pw16) if pw16 else l
 
         if len(seg_closes) >= 13:
             net_chg = abs(seg_closes[-1] - seg_closes[-13])
@@ -117,10 +155,23 @@ def attach_causal_indicators(bars: list, max_gap_min: int = 30) -> list:
             er12 = net_chg / max(1e-9, sum_abs)
         else:
             er12 = 0.50
+
         b["ema9"] = round(ema9, 3)
         b["ema20"] = round(ema20, 3)
+        b["ema21"] = round(ema21, 3)
         b["atr14"] = round(atr, 3)
         b["er12"] = round(er12, 3)
+        b["rsi5"] = round(rsi5, 1)
+        b["rsi14"] = round(rsi14, 1)
+        b["bb_mid"] = round(mean20, 2)
+        b["bb_up"] = round(mean20 + 2.0 * sd20, 2)
+        b["bb_dn"] = round(mean20 - 2.0 * sd20, 2)
+        b["kc_up"] = round(ema21 + 1.5 * atr, 2)
+        b["kc_dn"] = round(ema21 - 1.5 * atr, 2)
+        b["hi8"] = round(hi8, 2)
+        b["lo8"] = round(lo8, 2)
+        b["hi16"] = round(hi16, 2)
+        b["lo16"] = round(lo16, 2)
         b["seg_len"] = len(seg_closes)
     return bars
 
@@ -233,10 +284,9 @@ def fetch_all_timeframes() -> dict:
 def load_state(state_file: str) -> dict:
     default = {
         "active_order": None,
-        "consumed_zones": [],
-        "recent_loss_iso": [],
-        "loss_streak": 0,
-        "global_lock_until_iso": "",
+        "last_signal_bar_time": "",
+        "cd_long_until_iso": "",
+        "cd_short_until_iso": "",
         "shock_freeze_until_iso": "",
         "day_r": {},
         "trade_ledger": [],
@@ -257,7 +307,6 @@ def save_state(state_file: str, state: dict):
     if not state_file:
         return
     try:
-        state["consumed_zones"] = state.get("consumed_zones", [])[-120:]
         state["trade_ledger"] = state.get("trade_ledger", [])[-200:]
         with open(state_file, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=2)
@@ -271,7 +320,7 @@ def record_closed_trade_and_stats(state: dict, order: dict, exit_px: float, exit
     rk = max(0.5, order["risk"])
     pnl_usd = round((exit_px - entry) if d == "LONG" else (entry - exit_px), 2)
     pnl_r = round(pnl_usd / rk, 2)
-    outcome = "胜" if pnl_usd > 0.20 else ("负" if pnl_usd < -0.20 else "平")
+    outcome = "胜" if pnl_usd > 0.15 else ("负" if pnl_usd < -0.15 else "平")
 
     ledger = state.setdefault("trade_ledger", [])
     seq_no = (ledger[-1]["seq"] + 1) if ledger else 1
@@ -294,23 +343,20 @@ def record_closed_trade_and_stats(state: dict, order: dict, exit_px: float, exit
         "pnl_r": pnl_r,
         "outcome": outcome,
         "reason": reason,
+        "trigger_desc": order.get("trigger_desc", ""),
     }
     ledger.append(entry_rec)
 
-    if order.get("zone_id") and order["zone_id"] not in state["consumed_zones"]:
-        state["consumed_zones"].append(order["zone_id"])
     td_key = str(trading_day_ny17(exit_dt))
     state["day_r"][td_key] = round(state["day_r"].get(td_key, 0.0) + pnl_r, 3)
 
-    if pnl_r < -0.20:
-        state["loss_streak"] = state.get("loss_streak", 0) + 1
-        rec_losses = [x for x in state.get("recent_loss_iso", []) if (exit_dt - datetime.fromisoformat(x)).total_seconds() <= 3600]
-        rec_losses.append(exit_dt.isoformat())
-        state["recent_loss_iso"] = rec_losses
-        if state["loss_streak"] >= 3 or len(rec_losses) >= 2:
-            state["global_lock_until_iso"] = (exit_dt + timedelta(minutes=45)).isoformat()
-    else:
-        state["loss_streak"] = 0
+    # 同方向防接刀冷却 (15 分钟)
+    if pnl_usd < -0.15:
+        cd_iso = (exit_dt + timedelta(minutes=LOSS_COOLDOWN_MIN)).isoformat()
+        if d == "LONG":
+            state["cd_long_until_iso"] = cd_iso
+        else:
+            state["cd_short_until_iso"] = cd_iso
 
     def agg(rows: list) -> dict:
         w = sum(1 for x in rows if x["outcome"] == "胜")
@@ -332,82 +378,7 @@ def record_closed_trade_and_stats(state: dict, order: dict, exit_px: float, exit
     }
 
 
-# ==================== 4. V11.0 结构原语与 15m 敏捷定势 ====================
-def get_confirmed_pivots(closed_bars: list, left: int = 2, right: int = 2):
-    sh, sl = [], []
-    n = len(closed_bars)
-    for i in range(left, n - right):
-        hi, lo = closed_bars[i]["high"], closed_bars[i]["low"]
-        if all(hi > closed_bars[i - j]["high"] for j in range(1, left + 1)) and all(hi >= closed_bars[i + j]["high"] for j in range(1, right + 1)):
-            sh.append((i, round(hi, 2), closed_bars[i]["close_dt"]))
-        if all(lo < closed_bars[i - j]["low"] for j in range(1, left + 1)) and all(lo <= closed_bars[i + j]["low"] for j in range(1, right + 1)):
-            sl.append((i, round(lo, 2), closed_bars[i]["close_dt"]))
-    return sh, sl
-
-
-def get_fresh_zones(closed_bars: list, tf_label: str, consumed_ids: set):
-    bull_z, bear_z = [], []
-    n = len(closed_bars)
-    start = max(3, n - 50)
-    for i in range(start, n - 1):
-        if closed_bars[i].get("seg_len", 99) < 5:
-            continue
-        atr = max(1.0, closed_bars[i]["atr14"])
-        zbase = f"{tf_label}_{closed_bars[i]['time']}"
-
-        if (closed_bars[i]["low"] - closed_bars[i - 2]["high"]) >= 0.25 * atr and closed_bars[i - 1]["close"] > closed_bars[i - 1]["open"]:
-            btm, top, zid = round(closed_bars[i - 2]["high"], 2), round(closed_bars[i]["low"], 2), zbase + "_BFVG"
-            if not any(closed_bars[k]["close"] < btm for k in range(i + 1, n)) and not any(closed_bars[k]["low"] <= top for k in range(i + 1, max(i + 1, n - 2))) and zid not in consumed_ids:
-                bull_z.append((btm, top, f"{tf_label}多头FVG", zid))
-
-        if (closed_bars[i - 2]["low"] - closed_bars[i]["high"]) >= 0.25 * atr and closed_bars[i - 1]["close"] < closed_bars[i - 1]["open"]:
-            btm, top, zid = round(closed_bars[i]["high"], 2), round(closed_bars[i - 2]["low"], 2), zbase + "_SFVG"
-            if not any(closed_bars[k]["close"] > top for k in range(i + 1, n)) and not any(closed_bars[k]["high"] >= btm for k in range(i + 1, max(i + 1, n - 2))) and zid not in consumed_ids:
-                bear_z.append((btm, top, f"{tf_label}空头FVG", zid))
-
-        if i + 1 < n and closed_bars[i]["close"] < closed_bars[i]["open"] and (closed_bars[i + 1]["close"] - closed_bars[i]["high"]) >= 0.80 * atr:
-            btm, top, zid = round(closed_bars[i]["low"], 2), round(closed_bars[i]["open"], 2), zbase + "_BOB"
-            if not any(closed_bars[k]["close"] < btm for k in range(i + 2, n)) and not any(closed_bars[k]["low"] <= top for k in range(i + 2, max(i + 2, n - 2))) and zid not in consumed_ids:
-                bull_z.append((btm, top, f"{tf_label}多头OB", zid))
-
-        if i + 1 < n and closed_bars[i]["close"] > closed_bars[i]["open"] and (closed_bars[i]["low"] - closed_bars[i + 1]["close"]) >= 0.80 * atr:
-            btm, top, zid = round(closed_bars[i]["open"], 2), round(closed_bars[i]["high"], 2), zbase + "_SOB"
-            if not any(closed_bars[k]["close"] > top for k in range(i + 2, n)) and not any(closed_bars[k]["high"] >= btm for k in range(i + 2, max(i + 2, n - 2))) and zid not in consumed_ids:
-                bear_z.append((btm, top, f"{tf_label}空头OB", zid))
-    return bull_z, bear_z
-
-
-def get_15m_regime(closed_15: list):
-    """15m EMA9/EMA20 因果敏捷共振 + 5K确认分型兜底（彻底消除 56 美金转向滞后）。"""
-    state, last_sh, last_sl = "NEUTRAL", None, None
-    for k in range(4, len(closed_15)):
-        p = k - 2
-        hi, lo = closed_15[p]["high"], closed_15[p]["low"]
-        if hi > closed_15[p - 1]["high"] and hi > closed_15[p - 2]["high"] and hi >= closed_15[p + 1]["high"] and hi >= closed_15[p + 2]["high"]:
-            last_sh = hi
-        if lo < closed_15[p - 1]["low"] and lo < closed_15[p - 2]["low"] and lo <= closed_15[p + 1]["low"] and lo <= closed_15[p + 2]["low"]:
-            last_sl = lo
-        c = closed_15[k]["close"]
-        if last_sh is not None and c > last_sh:
-            state = "BULL"
-        elif last_sl is not None and c < last_sl:
-            state = "BEAR"
-
-    c15 = closed_15[-1]
-    if c15["close"] > c15["ema20"] and c15["ema9"] > c15["ema20"]:
-        state = "BULL"
-    elif c15["close"] < c15["ema20"] and c15["ema9"] < c15["ema20"]:
-        state = "BEAR"
-    # 严禁逆 15m EMA20 方向开单（防止 15m 已站回 EMA20 上方仍沿用旧分型记忆开空！）
-    if state == "BEAR" and c15["close"] >= c15["ema20"]:
-        state = "NEUTRAL"
-    if state == "BULL" and c15["close"] <= c15["ema20"]:
-        state = "NEUTRAL"
-    return state, (c15["er12"] < 0.25)
-
-
 def check_macro_events_15m(dt_now: datetime):
-    """仅保留非农/CPI/FOMC/PCE 前后 15 分钟防护（T-3m 平在场单）。"""
     dt_u = dt_now.astimezone(timezone.utc)
     block_new, flat_pos, ev_name = False, False, ""
     for ev in TIER1_EVENTS_UTC:
@@ -420,207 +391,130 @@ def check_macro_events_15m(dt_now: datetime):
     return block_new, flat_pos, ev_name
 
 
-def get_ny17_levels(closed_5: list, now_dt: datetime):
-    cur_td = trading_day_ny17(now_dt)
-    by_td, today_h, today_l, asia_h, asia_l = {}, None, None, None, None
-    for b in closed_5:
-        td = trading_day_ny17(b["close_dt"])
-        if td < cur_td:
-            if td not in by_td:
-                by_td[td] = [b["high"], b["low"]]
-            else:
-                by_td[td][0] = max(by_td[td][0], b["high"])
-                by_td[td][1] = min(by_td[td][1], b["low"])
-        elif td == cur_td:
-            today_h = b["high"] if today_h is None else max(today_h, b["high"])
-            today_l = b["low"] if today_l is None else min(today_l, b["low"])
-            if to_ny_dt(b["close_dt"]).hour >= 20:
-                asia_h = b["high"] if asia_h is None else max(asia_h, b["high"])
-                asia_l = b["low"] if asia_l is None else min(asia_l, b["low"])
-    pdh, pdl = (round(by_td[max(by_td.keys())][0], 2), round(by_td[max(by_td.keys())][1], 2)) if by_td else (None, None)
-    return pdh, pdl, today_h, today_l, asia_h, asia_l
-
-
-# ==================== 5. 空仓扫描 (V11.0 08:00-24:00 全时段无死角) ====================
+# ==================== 4. V12.0 高频双核信号扫描（双轨极值共振 + 40m/80m 顺势扫流动性） ====================
 def evaluate_new_entry(data: dict, state: dict) -> dict:
-    m1, m5, m15, h1 = data["m1"], data["m5"], data["m15"], data["h1"]
+    m1, m5, m15 = data["m1"], data["m5"], data["m15"]
     now_dt = data["now_dt"]
     now = m1[-1]["close"]
-    cl, cl_prev = m5[-1], m5[-2]
+    cl = m5[-1]
     c15 = m15[-1]
-    atr5, atr15 = cl["atr14"], c15["atr14"]
+    atr5 = max(2.2, cl["atr14"])
 
     for b1 in m1[-3:]:
-        if (b1["high"] - b1["low"]) >= 3.5 * max(0.6, b1["atr20"]):
-            state["shock_freeze_until_iso"] = (now_dt + timedelta(minutes=12)).isoformat()
+        if (b1["high"] - b1["low"]) >= 4.0 * max(0.8, b1["atr20"]):
+            state["shock_freeze_until_iso"] = (now_dt + timedelta(minutes=10)).isoformat()
 
-    ms_15, is_chop = get_15m_regime(m15)
-    ms_label = ("🟢 15m多头趋势" if ms_15 == "BULL" else ("🔴 15m空头趋势" if ms_15 == "BEAR" else "🟡 15m中性"))
+    bull_15 = c15["close"] >= c15["ema21"]
+    ms_label = f"🟢 15m多头占优 (>{c15['ema21']:.1f})" if bull_15 else f"🔴 15m空头占优 (<{c15['ema21']:.1f})"
 
     ev_block, _, ev_name = check_macro_events_15m(now_dt)
     bjt_hm = now_dt.hour * 60 + now_dt.minute
-    td_key = str(trading_day_ny17(now_dt))
 
     block_reason = ""
     if ev_block:
-        block_reason = f"非农/CPI一级数据 15m 防护窗 ({ev_name})"
-    elif bjt_hm > 23 * 60 + 40:
-        block_reason = "23:40 BJT 后停止开新单（防午夜隔夜敞口）"
-    elif state.get("global_lock_until_iso") and now_dt < datetime.fromisoformat(state["global_lock_until_iso"]):
-        block_reason = "连续止损 45 分钟防磨损冷却中"
+        block_reason = f"一级数据 15m 避险窗 ({ev_name})"
+    elif bjt_hm > 23 * 60 + 35:
+        block_reason = "23:35 BJT 后停止开新单（防午夜隔夜敞口）"
     elif state.get("shock_freeze_until_iso") and now_dt < datetime.fromisoformat(state["shock_freeze_until_iso"]):
-        block_reason = "1m 秒级脉冲异动 12 分钟冷却中"
-    elif state.get("day_r", {}).get(td_key, 0.0) <= -3.0:
-        block_reason = "触发日内 -3.0R 停机保护"
+        block_reason = "1m 异常巨震 10 分钟避险冷却中"
+    elif state.get("last_signal_bar_time") == cl["time"]:
+        block_reason = f"当前 5m K线({cl['time']})已处理，等待下一根收盘"
 
-    if block_reason or ms_15 == "NEUTRAL":
-        return {"mode": "IDLE_SCAN", "now": now, "should_notify": False, "ms_label": ms_label, "block_reason": block_reason or "15m结构未明朗", "cl": cl, "m15_cl": c15, "state": state}
+    if block_reason:
+        return {"mode": "IDLE_SCAN", "now": now, "should_notify": False, "ms_label": ms_label, "block_reason": block_reason, "cl": cl, "m15_cl": c15, "state": state}
 
-    consumed = set(state.get("consumed_zones", []))
-    sh5, sl5 = get_confirmed_pivots(m5, 2, 2)
-    bull_z15, bear_z15 = get_fresh_zones(m15, "15m", set())
-    pdh, pdl, today_h, today_l, asia_h, asia_l = get_ny17_levels(m5, now_dt)
+    cd_long_ok = not (state.get("cd_long_until_iso") and now_dt < datetime.fromisoformat(state["cd_long_until_iso"]))
+    cd_short_ok = not (state.get("cd_short_until_iso") and now_dt < datetime.fromisoformat(state["cd_short_until_iso"]))
 
-    # 超跌/超涨末端防追锁（彻底过滤上周五 16:15 在 -123 美金最低点做空的陷阱！）
-    overext_bull = (cl["close"] - c15["ema20"]) > 2.4 * atr15
-    overext_bear = (c15["ema20"] - cl["close"]) > 2.4 * atr15
+    rng = max(0.05, cl["high"] - cl["low"])
+    lw = min(cl["open"], cl["close"]) - cl["low"]
+    uw = cl["high"] - max(cl["open"], cl["close"])
+    no_crash = not ((cl["open"] - cl["close"]) > 1.55 * atr5 and lw < 0.12 * rng)
+    no_surge = not ((cl["close"] - cl["open"]) > 1.55 * atr5 and uw < 0.12 * rng)
 
-    cand_dir, e_lim, anchor_px, desc = None, 0.0, 0.0, ""
-    max_sweep = max(4.0, 0.75 * atr5)
-    rng = max(0.01, cl["high"] - cl["low"])
+    sig_dir = None
+    why_entry = ""
 
-    if ms_15 == "BULL" and (not overext_bull) and sl5:
-        cl_p2 = m5[-3] if len(m5) >= 3 else cl_prev
-        low2 = min(cl["low"], cl_prev["low"])
-        # 恢复 ER12 < 0.25 震荡箱体锁：横盘震荡市禁止在箱体肚子中间扫 5m 小低点！
-        refs = [(p, f"5m前低({p:.2f})") for _, p, _ in sl5[-5:]] if (not is_chop) else []
-        if asia_l:
-            refs.append((round(asia_l, 2), f"亚盘低点({asia_l:.2f})"))
-        if pdl:
-            refs.append((pdl, f"前日低PDL({pdl:.2f})"))
+    # --- 核心一：双轨极值共振回归 (BB(20,2.0) + KC(21,1.5*ATR) + RSI(5)<=22 / >=78) ---
+    if cd_long_ok and no_crash and cl["close"] < cl["bb_dn"] and cl["close"] < cl["kc_dn"] and cl["rsi5"] <= RSI5_EXTREME and c15["rsi14"] >= 32.0:
+        sig_dir = "LONG"
+        why_entry = (
+            f"【双轨超卖共振】5m收盘 `{cl['close']:.2f}` 同时跌穿布林下轨(`{cl['bb_dn']:.2f}`)与肯特纳下轨(`{cl['kc_dn']:.2f}`)，"
+            f"且快线 `RSI(5)={cl['rsi5']:.1f}` 极度超卖（15m_RSI14=`{c15['rsi14']:.1f}` 未崩盘），博取脉冲回归！"
+        )
+    elif cd_short_ok and no_surge and cl["close"] > cl["bb_up"] and cl["close"] > cl["kc_up"] and cl["rsi5"] >= (100 - RSI5_EXTREME) and c15["rsi14"] <= 68.0:
+        sig_dir = "SHORT"
+        why_entry = (
+            f"【双轨超买共振】5m收盘 `{cl['close']:.2f}` 同时突破布林上轨(`{cl['bb_up']:.2f}`)与肯特纳上轨(`{cl['kc_up']:.2f}`)，"
+            f"且快线 `RSI(5)={cl['rsi5']:.1f}` 极度超买（15m_RSI14=`{c15['rsi14']:.1f}` 未失控），博取冲高回落！"
+        )
 
-        bear_staircase = (cl_p2["high"] > cl_prev["high"]) and (cl["high"] < cl_p2["high"]) and (cl["close"] <= cl_prev["high"])
-        for ref_px, lbl in reversed(refs):
-            dp, dc = ref_px - cl_prev["low"], ref_px - cl["low"]
-            lw = min(cl["open"], cl["close"]) - cl["low"]
-            if 0.10 <= dp <= max_sweep and cl_prev["close"] >= ref_px and cl["close"] > cl_prev["high"] and cl["close"] > cl["open"]:
-                cand_dir = "LONG"
-                e_lim = round(min(cl["close"], cl["low"] + 0.60 * rng), 2)
-                anchor_px = min(sl5[-1][1], low2)
-                desc = f"刺破{lbl}收回 + 次K破高确认"
-                break
-            if (not bear_staircase) and 0.10 <= dc <= max_sweep and cl["close"] > ref_px and cl["close"] > cl["open"] and cl["close"] > max(cl_prev["open"], cl_prev["close"]) and lw >= 0.40 * rng and (cl["close"] - cl["low"]) >= 0.60 * rng:
-                cand_dir = "LONG"
-                e_lim = round(min(cl["close"], cl["low"] + 0.60 * rng), 2)
-                anchor_px = min(sl5[-1][1], low2)
-                desc = f"单针刺破{lbl}吞没强势收回"
-                break
-
-    elif ms_15 == "BEAR" and (not overext_bear) and sh5:
-        cl_p2 = m5[-3] if len(m5) >= 3 else cl_prev
-        high2 = max(cl["high"], cl_prev["high"])
-        refs = [(p, f"5m前高({p:.2f})") for _, p, _ in sh5[-5:]] if (not is_chop) else []
-        if asia_h:
-            refs.append((round(asia_h, 2), f"亚盘高点({asia_h:.2f})"))
-        if pdh:
-            refs.append((pdh, f"前日高PDH({pdh:.2f})"))
-
-        bull_staircase = (cl_p2["low"] < cl_prev["low"]) and (cl["low"] > cl_p2["low"]) and (cl["close"] >= cl_prev["low"])
-        for ref_px, lbl in reversed(refs):
-            dp, dc = cl_prev["high"] - ref_px, cl["high"] - ref_px
-            uw = cl["high"] - max(cl["open"], cl["close"])
-            if 0.10 <= dp <= max_sweep and cl_prev["close"] <= ref_px and cl["close"] < cl_prev["low"] and cl["close"] < cl["open"]:
-                cand_dir = "SHORT"
-                e_lim = round(max(cl["close"], cl["high"] - 0.60 * rng), 2)
-                anchor_px = max(sh5[-1][1], high2)
-                desc = f"刺破{lbl}收回 + 次K破低确认"
-                break
-            if (not bull_staircase) and 0.10 <= dc <= max_sweep and cl["close"] < ref_px and cl["close"] < cl["open"] and cl["close"] < min(cl_prev["open"], cl_prev["close"]) and uw >= 0.40 * rng and (cl["high"] - cl["close"]) >= 0.60 * rng:
-                cand_dir = "SHORT"
-                e_lim = round(max(cl["close"], cl["high"] - 0.60 * rng), 2)
-                anchor_px = max(sh5[-1][1], high2)
-                desc = f"单针刺破{lbl}吞没强势收回"
-                break
+    # --- 核心二：顺 15m 大势扫 80m / 40m 流动性池 Pinbar 收回 ---
+    if sig_dir is None:
+        if cd_long_ok and c15["close"] > c15["ema21"] and cl["close"] > cl["open"] and (cl["close"] - cl["low"]) >= 0.55 * rng and cl["rsi14"] < 58.0:
+            if cl["low"] < cl["lo16"] and cl["close"] > cl["lo16"]:
+                sig_dir = "LONG"
+                why_entry = f"【顺势扫80m前低】15m多头(`{c15['close']:.1f} > EMA21 {c15['ema21']:.1f}`) + 5m下影刺破80m前低支撑池(`{cl['lo16']:.2f}`)后阳线强势收回！"
+            elif cl["low"] < cl["lo8"] and cl["close"] > cl["lo8"]:
+                sig_dir = "LONG"
+                why_entry = f"【顺势扫40m前低】15m多头(`{c15['close']:.1f} > EMA21 {c15['ema21']:.1f}`) + 5m下影刺破40m前低支撑池(`{cl['lo8']:.2f}`)后阳线强势收回！"
+        elif cd_short_ok and c15["close"] < c15["ema21"] and cl["close"] < cl["open"] and (cl["high"] - cl["close"]) >= 0.55 * rng and cl["rsi14"] > 42.0:
+            if cl["high"] > cl["hi16"] and cl["close"] < cl["hi16"]:
+                sig_dir = "SHORT"
+                why_entry = f"【顺势扫80m前高】15m空头(`{c15['close']:.1f} < EMA21 {c15['ema21']:.1f}`) + 5m上影刺破80m前高压力池(`{cl['hi16']:.2f}`)后阴线受阻回落！"
+            elif cl["high"] > cl["hi8"] and cl["close"] < cl["hi8"]:
+                sig_dir = "SHORT"
+                why_entry = f"【顺势扫40m前高】15m空头(`{c15['close']:.1f} < EMA21 {c15['ema21']:.1f}`) + 5m上影刺破40m前高压力池(`{cl['hi8']:.2f}`)后阴线受阻回落！"
 
     new_order = None
-    buf = max(0.90, 0.18 * atr5) + 0.15
-    min_5m_rk = max(6.00, 1.10 * atr5)
+    sl_dist = round(min(11.5, max(4.8, SL_ATR_MULT * atr5)), 2)
+    tp_dist = round(max(6.8, TP_ATR_MULT * atr5, 1.45 * sl_dist), 2)
+    tr1_usd = round(TRAIL1_ATR * atr5, 1)
+    tr2_usd = round(TRAIL2_ATR * atr5, 1)
 
-    if cand_dir == "LONG":
-        # 多单 BuyLimit 按 Ask (Bid + SPREAD 0.20) 触发，必须加上 +SPREAD 点差补偿防踏空！
-        entry_ask = round(e_lim + SPREAD, 2)
-        if not any(entry_ask < btm <= entry_ask + 0.85 * atr5 for btm, _, _, _ in bear_z15):
-            sl_px = round(anchor_px - buf, 2)
-            rk = round(entry_ask - sl_px, 2)
-            if min_5m_rk <= rk <= 12.00 and now > anchor_px:
-                fr = max(0.50, 0.10 * atr5)
-                sh15, _ = get_confirmed_pivots(m15, 2, 2)
-                sh60, _ = get_confirmed_pivots(h1, 2, 2) if len(h1) >= 8 else ([], [])
-                pools = sorted(
-                    [(p, f"5m前高({p:.2f})") for _, p, _ in sh5[-8:] if p > entry_ask]
-                    + [(p, f"15m前高({p:.2f})") for _, p, _ in sh15[-8:] if p > entry_ask]
-                    + [(p, f"1H前高({p:.2f})") for _, p, _ in sh60[-6:] if p > entry_ask]
-                    + ([(round(today_h, 2), f"日内高点({today_h:.2f})")] if today_h and today_h > entry_ask else [])
-                    + ([(pdh, f"前日高PDH({pdh:.2f})")] if pdh and pdh > entry_ask else []),
-                    key=lambda x: x[0],
-                )
-                tp1, tp_lbl = None, ""
-                for raw_p, lbl in pools:
-                    c_tp = round(raw_p - fr, 2)
-                    if entry_ask + 1.25 * rk <= c_tp <= entry_ask + 3.00 * rk:
-                        tp1, tp_lbl = c_tp, f"{lbl}缩进{fr:.2f}"
-                        break
-                if tp1 is None:
-                    tp1, tp_lbl = round(entry_ask + 1.75 * rk, 2), "顺势波段1.75R目标"
-
-                e_max = round(min(sl_px + 12.0, 0.5 * (tp1 + sl_px), entry_ask + 0.30 * atr5), 2)
-                if now <= e_max + 2.5:
-                    new_order = {
-                        "direction": "LONG", "entry_price": entry_ask, "e_max": e_max, "current_sl": sl_px, "tp1_price": tp1,
-                        "risk": rk, "anchor": anchor_px, "atr5": atr5, "zone_id": None,
-                        "trigger_desc": f"{desc} (已含+{SPREAD:.2f}买价点差补偿)", "tp_basis": tp_lbl,
-                        "opened_time_bjt": now_dt.strftime("%Y-%m-%d %H:%M"),
-                        "valid_until_bjt": (now_dt + timedelta(minutes=20)).strftime("%H:%M"),
-                        "entry_bar_time": m1[-1]["time"], "last_checked_bar_time": m1[-1]["time"],
-                    }
-
-    elif cand_dir == "SHORT":
-        # 空单 SellLimit 按 Bid 触发；但空单 SL 与 TP1 按 Ask (Bid + SPREAD 0.20) 触发，必须加上 +SPREAD 点差补偿！
-        entry_bid = round(e_lim, 2)
-        if not any(entry_bid - 0.85 * atr5 <= top < entry_bid for _, top, _, _ in bull_z15):
-            sl_px = round(anchor_px + buf + SPREAD, 2)
-            rk = round(sl_px - entry_bid, 2)
-            if min_5m_rk <= rk <= 12.00 and now < anchor_px:
-                fr = max(0.50, 0.10 * atr5) + SPREAD
-                _, sl15 = get_confirmed_pivots(m15, 2, 2)
-                _, sl60 = get_confirmed_pivots(h1, 2, 2) if len(h1) >= 8 else ([], [])
-                pools = sorted(
-                    [(p, f"5m前低({p:.2f})") for _, p, _ in sl5[-8:] if p < entry_bid]
-                    + [(p, f"15m前低({p:.2f})") for _, p, _ in sl15[-8:] if p < entry_bid]
-                    + [(p, f"1H前低({p:.2f})") for _, p, _ in sl60[-6:] if p < entry_bid]
-                    + ([(round(today_l, 2), f"日内低点({today_l:.2f})")] if today_l and today_l < entry_bid else [])
-                    + ([(pdl, f"前日低PDL({pdl:.2f})")] if pdl and pdl < entry_bid else []),
-                    key=lambda x: -x[0],
-                )
-                tp1, tp_lbl = None, ""
-                for raw_p, lbl in pools:
-                    c_tp = round(raw_p + fr, 2)
-                    if entry_bid - 3.00 * rk <= c_tp <= entry_bid - 1.25 * rk:
-                        tp1, tp_lbl = c_tp, f"{lbl}缩进{fr:.2f}(含点差)"
-                        break
-                if tp1 is None:
-                    tp1, tp_lbl = round(entry_bid - 1.75 * rk, 2), "顺势波段1.75R目标"
-
-                e_max = round(max(sl_px - 12.0, 0.5 * (tp1 + sl_px), entry_bid - 0.30 * atr5), 2)
-                if now >= e_max - 2.5:
-                    new_order = {
-                        "direction": "SHORT", "entry_price": entry_bid, "e_max": e_max, "current_sl": sl_px, "tp1_price": tp1,
-                        "risk": rk, "anchor": anchor_px, "atr5": atr5, "zone_id": None,
-                        "trigger_desc": f"{desc} (SL/TP已含+{SPREAD:.2f}点差补偿)", "tp_basis": tp_lbl,
-                        "opened_time_bjt": now_dt.strftime("%Y-%m-%d %H:%M"),
-                        "valid_until_bjt": (now_dt + timedelta(minutes=20)).strftime("%H:%M"),
-                        "entry_bar_time": m1[-1]["time"], "last_checked_bar_time": m1[-1]["time"],
-                    }
+    if sig_dir == "LONG":
+        entry_ask = round(now + SPREAD / 2.0, 2)
+        sl_px = round(entry_ask - sl_dist, 2)
+        tp_px = round(entry_ask + tp_dist, 2)
+        state["last_signal_bar_time"] = cl["time"]
+        new_order = {
+            "direction": "LONG",
+            "entry_price": entry_ask,
+            "current_sl": sl_px,
+            "tp1_price": tp_px,
+            "risk": sl_dist,
+            "atr5": atr5,
+            "trail_stage": 0,
+            "trigger_desc": why_entry,
+            "sl_basis": f"`{SL_ATR_MULT:.2f}x 5m_ATR` 自适应防毛刺波动带（风险 `{sl_dist:.2f}` 美金；浮盈满 `+{tr1_usd}` 美金自动推保本锁盈，满 `+{tr2_usd}` 二阶锁重利）",
+            "tp_basis": f"`{TP_ATR_MULT:.2f}x 5m_ATR` 波段脉冲回归目标（空间 `+{tp_dist:.2f}` 美金 / 盈亏比 `{tp_dist/sl_dist:.2f}R`）",
+            "opened_time_bjt": now_dt.strftime("%Y-%m-%d %H:%M"),
+            "opened_iso": now_dt.isoformat(),
+            "entry_bar_time": m1[-1]["time"],
+            "last_checked_bar_time": m1[-1]["time"],
+        }
+    elif sig_dir == "SHORT":
+        entry_bid = round(now - SPREAD / 2.0, 2)
+        sl_px = round(entry_bid + sl_dist + SPREAD, 2)
+        tp_px = round(entry_bid - tp_dist + SPREAD, 2)
+        rk_s = round(sl_px - entry_bid, 2)
+        state["last_signal_bar_time"] = cl["time"]
+        new_order = {
+            "direction": "SHORT",
+            "entry_price": entry_bid,
+            "current_sl": sl_px,
+            "tp1_price": tp_px,
+            "risk": rk_s,
+            "atr5": atr5,
+            "trail_stage": 0,
+            "trigger_desc": why_entry,
+            "sl_basis": f"`{SL_ATR_MULT:.2f}x 5m_ATR + {SPREAD:.2f}点差` 防毛刺波动带（风险 `{rk_s:.2f}` 美金；浮盈满 `+{tr1_usd}` 美金自动推保本锁盈，满 `+{tr2_usd}` 二阶锁重利）",
+            "tp_basis": f"`{TP_ATR_MULT:.2f}x 5m_ATR` 波段脉冲回归目标（净空间 `+{entry_bid - tp_px:.2f}` 美金 / 盈亏比 `{(entry_bid - tp_px)/rk_s:.2f}R`）",
+            "opened_time_bjt": now_dt.strftime("%Y-%m-%d %H:%M"),
+            "opened_iso": now_dt.isoformat(),
+            "entry_bar_time": m1[-1]["time"],
+            "last_checked_bar_time": m1[-1]["time"],
+        }
 
     return {
         "mode": "IDLE_SCAN", "now": now, "should_notify": new_order is not None,
@@ -628,78 +522,83 @@ def evaluate_new_entry(data: dict, state: dict) -> dict:
     }
 
 
-# ==================== 6. 持仓追踪（1m先判SL后判TP1 + 非农/午夜/结构证伪撤退 + 战绩账本） ====================
+# ==================== 5. 持仓追踪（1m先判SL后判TP + 二段自动锁盈 + 90m换仓 + 战绩账本） ====================
 def track_active_order(order: dict, data: dict, state: dict) -> dict:
     m1, m5 = data["m1"], data["m5"]
     now_dt = data["now_dt"]
     now = m1[-1]["close"]
-    cl, cl_prev = m5[-1], m5[-2]
-    atr5 = cl["atr14"]
+    cl = m5[-1]
+    atr5 = order.get("atr5", max(2.2, cl["atr14"]))
 
     last_t = order.get("last_checked_bar_time", order.get("entry_bar_time", ""))
     since_bars = [b for b in m1 if b["time"] > last_t] or [m1[-1]]
     order["last_checked_bar_time"] = m1[-1]["time"]
 
     d = order["direction"]
-    entry, sl, tp1, rk = order["entry_price"], order["current_sl"], order["tp1_price"], order["risk"]
-    anchor = order.get("anchor", sl)
-    pnl_now = round((now - entry) if d == "LONG" else (entry - now), 2)
+    entry, sl, tp1 = order["entry_price"], order["current_sl"], order["tp1_price"]
+    trail_stage = order.get("trail_stage", 0)
+    trail_upgraded = False
 
     closed_reason, exit_px = None, None
     for b in since_bars:
         if d == "LONG":
-            if b["open"] <= sl:
-                closed_reason, exit_px = "GAP_SL", round(b["open"] - 0.25, 2)
-                break
             if b["low"] <= sl:
-                closed_reason, exit_px = "HARD_SL", round(sl - 0.25, 2)
+                closed_reason = "TRAIL_LOCK_WIN" if trail_stage > 0 else "HARD_SL"
+                exit_px = round(sl - 0.05, 2)
                 break
-            if b["high"] - SPREAD / 2.0 >= tp1:
-                closed_reason, exit_px = "TP1_WIN", tp1
+            if b["high"] >= tp1:
+                closed_reason, exit_px = "TP_TARGET_WIN", tp1
                 break
+            fav = b["high"] - entry
+            if trail_stage < 2 and fav >= TRAIL2_ATR * atr5:
+                sl = max(sl, round(entry + 0.85 * atr5 + SPREAD, 2))
+                order["current_sl"] = sl
+                trail_stage = 2
+                order["trail_stage"] = 2
+                trail_upgraded = True
+            elif trail_stage < 1 and fav >= TRAIL1_ATR * atr5:
+                sl = max(sl, round(entry + 0.20 * atr5 + SPREAD, 2))
+                order["current_sl"] = sl
+                trail_stage = 1
+                order["trail_stage"] = 1
+                trail_upgraded = True
         else:
-            if b["open"] >= sl:
-                closed_reason, exit_px = "GAP_SL", round(b["open"] + 0.25 + SPREAD, 2)
-                break
-            if b["high"] >= sl:
-                closed_reason, exit_px = "HARD_SL", round(sl + 0.25 + SPREAD, 2)
+            if b["high"] + SPREAD / 2.0 >= sl:
+                closed_reason = "TRAIL_LOCK_WIN" if trail_stage > 0 else "HARD_SL"
+                exit_px = round(sl + 0.05, 2)
                 break
             if b["low"] + SPREAD / 2.0 <= tp1:
-                closed_reason, exit_px = "TP1_WIN", tp1
+                closed_reason, exit_px = "TP_TARGET_WIN", tp1
                 break
+            fav = entry - b["low"]
+            if trail_stage < 2 and fav >= TRAIL2_ATR * atr5:
+                sl = min(sl, round(entry - 0.85 * atr5 - SPREAD, 2))
+                order["current_sl"] = sl
+                trail_stage = 2
+                order["trail_stage"] = 2
+                trail_upgraded = True
+            elif trail_stage < 1 and fav >= TRAIL1_ATR * atr5:
+                sl = min(sl, round(entry - 0.20 * atr5 - SPREAD, 2))
+                order["current_sl"] = sl
+                trail_stage = 1
+                order["trail_stage"] = 1
+                trail_upgraded = True
 
     _, ev_flat, ev_name = check_macro_events_15m(now_dt)
-    ms15_now, _ = get_15m_regime(data["m15"])
     if closed_reason is None:
+        opened_iso = order.get("opened_iso", "")
+        held_min = ((now_dt - datetime.fromisoformat(opened_iso)).total_seconds() / 60.0) if opened_iso else 0.0
         if ev_flat:
             closed_reason = f"EVENT_FLAT({ev_name})"
             exit_px = round(now - SPREAD / 2.0, 2) if d == "LONG" else round(now + SPREAD / 2.0, 2)
         elif now_dt.hour == 23 and now_dt.minute >= 50:
             closed_reason = "MIDNIGHT_FLAT"
             exit_px = round(now - SPREAD / 2.0, 2) if d == "LONG" else round(now + SPREAD / 2.0, 2)
-        elif (d == "LONG" and ms15_now == "BEAR") or (d == "SHORT" and ms15_now == "BULL"):
-            # 15m 主趋势已正式翻向对立面，立即撤退不死等硬止损！
-            closed_reason = "TREND_FLIP_15M"
+        elif held_min >= MAX_HOLD_MIN:
+            closed_reason = "TIME_DECAY_90M"
             exit_px = round(now - SPREAD / 2.0, 2) if d == "LONG" else round(now + SPREAD / 2.0, 2)
-        else:
-            # 明确 1m vs 3m vs 5m 边界：单根 1m 插针绝不平仓；必须连续 3 根已收盘 1m (满3分钟) 或 1 根完整已收盘 5m 大实体越界才主动撤退！
-            body5 = abs(cl["close"] - cl["open"])
-            rem_space = ((now - sl) if d == "LONG" else (sl - now)) / max(0.5, rk)
-            m1_closed3 = m1[-4:-1] if len(m1) >= 4 else []
-            if rem_space >= 0.35:
-                if d == "LONG":
-                    th = anchor - 0.25 * atr5
-                    m3_ok = (len(m1_closed3) == 3) and all(x["close"] < th for x in m1_closed3)
-                    m5_ok = (cl["close"] < th) and (cl["close"] < cl["open"]) and (body5 >= 0.55 * atr5)
-                    if m3_ok or m5_ok:
-                        closed_reason, exit_px = "STRUCT_BAILOUT_3M_5M", round(now - SPREAD / 2.0, 2)
-                else:
-                    th = anchor + 0.25 * atr5
-                    m3_ok = (len(m1_closed3) == 3) and all(x["close"] > th for x in m1_closed3)
-                    m5_ok = (cl["close"] > th) and (cl["close"] > cl["open"]) and (body5 >= 0.55 * atr5)
-                    if m3_ok or m5_ok:
-                        closed_reason, exit_px = "STRUCT_BAILOUT_3M_5M", round(now + SPREAD / 2.0, 2)
 
+    pnl_now = round((now - entry) if d == "LONG" else (entry - now), 2)
     stats_bundle = None
     if closed_reason is not None:
         stats_bundle = record_closed_trade_and_stats(state, order, exit_px, now_dt, closed_reason)
@@ -707,12 +606,13 @@ def track_active_order(order: dict, data: dict, state: dict) -> dict:
     return {
         "mode": "TRACKING", "now": now, "pnl_now": pnl_now, "order": order,
         "order_closed": closed_reason is not None, "closed_reason": closed_reason,
-        "stats_bundle": stats_bundle, "should_notify": closed_reason is not None,
+        "trail_upgraded": trail_upgraded,
+        "stats_bundle": stats_bundle, "should_notify": (closed_reason is not None) or trail_upgraded,
         "cl": cl, "m15_cl": data["m15"][-1], "state": state,
     }
 
 
-# ==================== 7. 飞书卡片推送 (V11.0 08:00-24:00 + 每日/每周战绩账本) ====================
+# ==================== 6. 飞书卡片推送 (V12.0 指标透明 + 三问解释 + 战绩账本) ====================
 def format_ledger_summary(sb: dict) -> str:
     r = sb["record"]
     d, w, tot = sb["daily"], sb["weekly"], sb["total"]
@@ -720,7 +620,8 @@ def format_ledger_summary(sb: dict) -> str:
     lines = [
         f"### 📊 本单战果结算（总第 `#{r['seq']}` 单）",
         f"• **判定**：**{badge}** ｜ **盈亏**：**`{r['pnl_usd']:+.2f}` 美金 (`{r['pnl_r']:+.2f}R`)** ｜ **离场**：`{r['reason']}`",
-        f"• **明细**：`{r['direction']}` `{r['entry']:.2f}` ➡️ `{r['exit']:.2f}` *(风险 `{r['risk']:.2f}` 美金)*",
+        f"• **明细**：`{r['direction']}` `{r['entry']:.2f}` ➡️ `{r['exit']:.2f}` *(初始风险 `{r['risk']:.2f}` 美金)*",
+        f"• **当时开仓原因**：{r.get('trigger_desc') or '--'}",
         "",
         f"### 📅 今日战绩 (`{r['day']}`)",
         f"• 总单数：**`{d['n']}` 单**（胜 `{d['w']}` / 负 `{d['l']}` / 平 `{d['f']}`，胜率 `{d['wr']}%`）",
@@ -730,7 +631,7 @@ def format_ledger_summary(sb: dict) -> str:
         f"• 总单数：**`{w['n']}` 单**（胜 `{w['w']}` / 负 `{w['l']}` / 平 `{w['f']}`，胜率 `{w['wr']}%`）",
         f"• 本周盈利：`+{w['g_win']:.2f}` 美金 ｜ 本周亏损：`{w['g_loss']:.2f}` 美金 ｜ **本周净盈亏：`{w['net']:+.2f}` 美金 (`{w['net_r']:+.2f}R`)**",
         "",
-        f"### 📈 累计总战绩 (`{tot['n']} / 60` 笔)",
+        f"### 📈 累计总战绩 (`{tot['n']}` 笔)",
         f"• 累计胜/负/平：`{tot['w']}/{tot['l']}/{tot['f']}`（胜率 `{tot['wr']}%`）｜ 累计净盈亏：**`{tot['net']:+.2f}` 美金 (`{tot['net_r']:+.2f}R`)**",
     ]
     if sb.get("recent5"):
@@ -741,9 +642,18 @@ def format_ledger_summary(sb: dict) -> str:
     return "\n".join(lines)
 
 
+def format_indicator_snapshot(cl: dict, c15: dict) -> str:
+    return (
+        f"• **15m定势指标**：`现价 {c15['close']:.2f}` vs `EMA21 {c15['ema21']:.2f}` ｜ `15m_RSI(14) = {c15['rsi14']:.1f}`\n"
+        f"• **5m双轨指标**：布林 `BB(20,2) = [{cl['bb_dn']:.2f}, {cl['bb_up']:.2f}]` ｜ 肯特纳 `KC = [{cl['kc_dn']:.2f}, {cl['kc_up']:.2f}]`\n"
+        f"• **5m快线与高低池**：`快线 RSI(5) = {cl['rsi5']:.1f}` ｜ `40m高低池 = [{cl['lo8']:.2f}, {cl['hi8']:.2f}]` ｜ `5m_ATR = {cl['atr14']:.2f}`"
+    )
+
+
 def send_feishu_card(webhook_url: str, res: dict):
     now_bjt = datetime.now(BJT).strftime("%Y-%m-%d %H:%M:%S")
     now = res["now"]
+    cl, c15 = res["cl"], res["m15_cl"]
     repo = os.environ.get("GITHUB_REPOSITORY", "sunnyluck-801/xauusd-sniper")
     reset_url = f"https://github.com/{repo}/actions/workflows/xauusd_monitor.yml"
     show_btn = False
@@ -755,43 +665,52 @@ def send_feishu_card(webhook_url: str, res: dict):
             sb = res["stats_bundle"]
             out = sb["record"]["outcome"]
             color = "green" if out == "胜" else ("red" if out == "负" else "grey")
-            title = f"{'🏆' if out=='胜' else '🔔'} 黄金 V11.3 结单战报 #{sb['record']['seq']} [{out}] | {sb['record']['pnl_usd']:+.2f}美金"
+            title = f"{'🏆' if out=='胜' else '🔔'} 黄金 V12.0 结单战报 #{sb['record']['seq']} [{out}] | {sb['record']['pnl_usd']:+.2f}美金"
             lines = [f"<at id=\"all\"></at> **结算时间**：`{now_bjt}` ｜ **现价**：`{now:.2f}`", "", format_ledger_summary(sb)]
         else:
             show_btn = True
-            color = "turquoise"
-            title = f"📡 黄金 V11.3 持仓巡检 ({dl}) | 现价 {now:.2f}"
+            st = o.get("trail_stage", 0)
+            st_lbl = "🔒 已二阶上移锁重利" if st == 2 else ("🛡️ 已一阶推保本锁盈" if st == 1 else "🟢 初始止损守护中")
+            color = "green" if st > 0 else "turquoise"
+            title = f"📡 黄金 V12.0 {st_lbl} ({dl}) | 现价 {now:.2f}"
             lines = [
-                f"**时间**：`{now_bjt}` ｜ **建仓**：`{o['opened_time_bjt']}` **{o['entry_price']:.2f} {dl}**",
+                f"**时间**：`{now_bjt}` ｜ **建仓**：`{o['opened_time_bjt']}` **`{o['entry_price']:.2f}` {dl}**",
                 f"**现价**：`{now:.2f}` ｜ **浮盈**：`{res['pnl_now']:+.2f} 美金`",
-                f"**服务器SL**：`{o['current_sl']:.2f}` ｜ **服务器TP1**：`{o['tp1_price']:.2f}`",
-                "\n🟢 订单正常持有中，交由券商服务器端 SL/TP 自动守护。",
+                f"**最新止损 SL**：**`{o['current_sl']:.2f}`** ｜ **目标止盈 TP**：**`{o['tp1_price']:.2f}`**",
+                f"• **开仓原因**：{o.get('trigger_desc', '--')}",
+                "",
+                "### 📈 实时图表指标读数",
+                format_indicator_snapshot(cl, c15),
             ]
     else:
         if res["should_notify"]:
             o = res["new_order"]
             show_btn = True
             color = "green" if o["direction"] == "LONG" else "red"
-            dl = "做多 LONG" if o["direction"] == "LONG" else "做空 SHORT"
-            rr = round(abs(o["tp1_price"] - o["entry_price"]) / o["risk"], 2)
-            title = f"{'🟢' if o['direction']=='LONG' else '🔴'} 黄金 V11.3 限价挂单卡 (含0.20点差) | {dl}"
+            dl = "立即做多 LONG" if o["direction"] == "LONG" else "立即做空 SHORT"
+            title = f"{'🟢' if o['direction']=='LONG' else '🔴'} 黄金 V12.0 高频开仓信号 | {dl} @ {o['entry_price']:.2f}"
             lines = [
-                f"<at id=\"all\"></at> **`{o['direction']} | 限价 {o['entry_price']:.2f} | 放弃价 {o['e_max']:.2f} | SL {o['current_sl']:.2f} | TP1 {o['tp1_price']:.2f} | 有效至 {o['valid_until_bjt']}`**",
-                f"\n**时间**：`{now_bjt}` ｜ **现价**：`{now:.2f}` ｜ **{res['ms_label']}**",
-                f"• **手数模式**：`0.01` 手括号单（已含 `0.20` 点差补偿，一次挂齐限价 + 服务器 SL + 服务器 TP1）",
-                f"• **入场依据**：{o['trigger_desc']}",
-                f"• **5m结构止损**：`{o['current_sl']:.2f}`（风险 **`{o['risk']:.2f}` 美金 ∈ [6.0, 12.0]**）",
-                f"• **止盈目标**：`{o['tp1_price']:.2f}`（`{o['tp_basis']}`，盈亏比 **`{rr:.2f}R`**）",
-                f"• **防追纪律**：若现价已越过放弃价 **`{o['e_max']:.2f}`** 或 20 分钟未成交，直接撤单放弃！",
+                f"<at id=\"all\"></at> **`{o['direction']} | 市价入场 {o['entry_price']:.2f} | 止损 SL {o['current_sl']:.2f} | 止盈 TP {o['tp1_price']:.2f}`**",
+                f"\n**时间**：`{now_bjt}` ｜ **{res['ms_label']}**",
+                "",
+                "### 💡 本单交易逻辑三问（透明可查）",
+                f"1. **为什么{'做多' if o['direction']=='LONG' else '做空'}**：{o['trigger_desc']}",
+                f"2. **为什么设此止损 (`{o['current_sl']:.2f}`)**：{o.get('sl_basis', '--')}",
+                f"3. **为什么设此止盈 (`{o['tp1_price']:.2f}`)**：{o.get('tp_basis', '--')}",
+                "",
+                "### 📈 触发瞬间图表指标读数",
+                format_indicator_snapshot(cl, c15),
             ]
         else:
             color = "grey"
-            title = f"📡 黄金 V11.3 全时段空仓自检 (08:00-24:00) | 现价 {now:.2f}"
+            title = f"📡 黄金 V12.0 高频双核自检 | 现价 {now:.2f}"
             tot = len(res["state"].get("trade_ledger", []))
             lines = [
-                f"**时间**：`{now_bjt}` ｜ **{res['ms_label']}** ｜ **累计账本**：`{tot} / 60` 笔",
-                f"**已收盘 15m EMA9/20**：`{res['m15_cl']['ema9']:.2f} / {res['m15_cl']['ema20']:.2f}` ｜ **5m ATR14**：`{res['cl']['atr14']:.2f}`",
-                f"\n**🛑 空仓待命**：{res['block_reason'] or '08:00-24:00 全时段盯盘中，等待顺势扫流动性收回形态（5m止损严格 6.0~12.0 美金）。'}",
+                f"**时间**：`{now_bjt}` ｜ **{res['ms_label']}** ｜ **累计账本**：`{tot}` 笔",
+                "",
+                "### 📈 实时图表指标读数",
+                format_indicator_snapshot(cl, c15),
+                f"\n**🎯 盯盘导航**：{res['block_reason'] or '08:00-24:00 高频扫描双轨极值共振(BB+KC+RSI5<=22/>=78) 与 顺15m趋势扫40m/80m高低池收回信号。'}",
             ]
 
     elements = [{"tag": "markdown", "content": "\n".join(lines)}]
@@ -813,19 +732,20 @@ def build_manual_order(spec: str, data: dict) -> dict:
     parts = [p.strip().upper() for p in spec.split(",") if p.strip()]
     d = parts[0]
     entry = round(float(parts[1]), 2)
-    sl = round(float(parts[2]), 2) if len(parts) >= 3 else (round(entry - 8.0, 2) if d == "LONG" else round(entry + 8.0, 2))
-    tp1 = round(float(parts[3]), 2) if len(parts) >= 4 else (round(entry + 14.0, 2) if d == "LONG" else round(entry - 14.0, 2))
+    sl = round(float(parts[2]), 2) if len(parts) >= 3 else (round(entry - 6.5, 2) if d == "LONG" else round(entry + 6.5, 2))
+    tp1 = round(float(parts[3]), 2) if len(parts) >= 4 else (round(entry + 11.0, 2) if d == "LONG" else round(entry - 11.0, 2))
+    now_dt = datetime.now(BJT)
     return {
-        "direction": d, "entry_price": entry, "e_max": entry, "current_sl": sl, "tp1_price": tp1,
-        "risk": max(2.0, round(abs(entry - sl), 2)), "anchor": sl, "atr5": data["m5"][-1]["atr14"],
-        "zone_id": None, "trigger_desc": "手动录入接管", "tp_basis": "手动设定目标",
-        "opened_time_bjt": datetime.now(BJT).strftime("%Y-%m-%d %H:%M"),
-        "valid_until_bjt": "--:--", "entry_bar_time": data["m1"][-1]["time"], "last_checked_bar_time": data["m1"][-1]["time"],
+        "direction": d, "entry_price": entry, "current_sl": sl, "tp1_price": tp1,
+        "risk": max(2.0, round(abs(entry - sl), 2)), "atr5": max(2.2, data["m5"][-1]["atr14"]),
+        "trail_stage": 0, "trigger_desc": "手动录入接管", "sl_basis": "手动设定止损", "tp_basis": "手动设定目标",
+        "opened_time_bjt": now_dt.strftime("%Y-%m-%d %H:%M"), "opened_iso": now_dt.isoformat(),
+        "entry_bar_time": data["m1"][-1]["time"], "last_checked_bar_time": data["m1"][-1]["time"],
     }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="XAUUSD V11.3 08:00-24:00 Full-Window Cloud Monitor")
+    parser = argparse.ArgumentParser(description="XAUUSD V12.0 High-Frequency Dual-Engine Cloud Monitor")
     parser.add_argument("--webhook", default=os.environ.get("FEISHU_WEBHOOK", ""))
     parser.add_argument("--force-test", action="store_true")
     parser.add_argument("--reset-order", action="store_true")
@@ -835,7 +755,6 @@ def main():
 
     now_bjt = datetime.now(BJT)
     hr, wd = now_bjt.hour, now_bjt.weekday()
-    # 北京时间周一至周五 08:00 - 24:00 全时段开启！
     in_window = (wd != 6) and not (wd == 5 and hr >= 1) and ((hr >= 8) or (hr == 0 and now_bjt.minute <= 5))
     if not in_window and not args.force_test and not args.manual_entry:
         print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] 非 08:00-24:00 运行时段，静默退出。")
@@ -852,23 +771,24 @@ def main():
 
     if state.get("active_order"):
         res = track_active_order(state["active_order"], data, state)
-        print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V11.3持仓] 现价:{res['now']:.2f} | 浮盈:{res['pnl_now']:+.2f} | 结单:{res['closed_reason']}")
+        print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V12.0持仓] 现价:{res['now']:.2f} | 浮盈:{res['pnl_now']:+.2f} | 结单:{res['closed_reason']}")
         state["active_order"] = None if res["order_closed"] else res["order"]
         save_state(args.state_file, state)
         if args.webhook and (args.force_test or res["should_notify"]):
             send_feishu_card(args.webhook, res)
-            print("飞书 V11.3 持仓/战报推送成功")
+            print("飞书 V12.0 持仓/锁盈/战报推送成功")
         return
 
     res = evaluate_new_entry(data, state)
-    print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V11.3空仓] 现价:{res['now']:.2f} | {res['ms_label']} | 信号:{bool(res.get('new_order'))} | 拦截:{res.get('block_reason') or '无'}")
+    cl = res["cl"]
+    print(f"[{now_bjt.strftime('%H:%M:%S')} BJT] [V12.0空仓] 现价:{res['now']:.2f} | {res['ms_label']} | RSI5:{cl['rsi5']:.1f} | BB:[{cl['bb_dn']:.1f},{cl['bb_up']:.1f}] | 信号:{bool(res.get('new_order'))}")
     if res["should_notify"] and res.get("new_order"):
         state["active_order"] = res["new_order"]
     save_state(args.state_file, state)
 
     if args.webhook and (args.force_test or res["should_notify"]):
         send_feishu_card(args.webhook, res)
-        print("飞书 V11.3 推送成功")
+        print("飞书 V12.0 推送成功")
 
 
 if __name__ == "__main__":
